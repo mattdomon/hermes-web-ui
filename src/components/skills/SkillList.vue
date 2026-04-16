@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { NSwitch, useMessage } from 'naive-ui'
 import type { SkillCategory } from '@/api/skills'
 import { toggleSkill } from '@/api/skills'
 import { useI18n } from 'vue-i18n'
+import { getSkillCategoryLabel, getSkillLabel } from '@/lib/skill-labels'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const message = useMessage()
 
 const props = defineProps<{
@@ -21,6 +22,14 @@ const emit = defineEmits<{
 const collapsedCategories = ref<Set<string>>(new Set())
 const togglingSkills = ref<Set<string>>(new Set())
 
+watch(
+  () => props.categories.map(category => category.name),
+  (names) => {
+    collapsedCategories.value = new Set(names)
+  },
+  { immediate: true },
+)
+
 const filteredCategories = computed(() => {
   if (!props.searchQuery) return props.categories
   const q = props.searchQuery.toLowerCase()
@@ -28,10 +37,17 @@ const filteredCategories = computed(() => {
     .map(cat => ({
       ...cat,
       skills: cat.skills.filter(
-        s => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
+        s =>
+          s.name.toLowerCase().includes(q)
+          || s.description.toLowerCase().includes(q)
+          || getSkillLabel(s.name, locale.value).toLowerCase().includes(q),
       ),
     }))
-    .filter(cat => cat.skills.length > 0 || cat.name.toLowerCase().includes(q))
+    .filter(cat =>
+      cat.skills.length > 0
+      || cat.name.toLowerCase().includes(q)
+      || getSkillCategoryLabel(cat.name, locale.value).toLowerCase().includes(q),
+    )
 })
 
 function toggleCategory(name: string) {
@@ -42,8 +58,21 @@ function toggleCategory(name: string) {
   }
 }
 
+function isCategoryCollapsed(name: string) {
+  return !props.searchQuery && collapsedCategories.value.has(name)
+}
+
 function handleSelect(category: string, skill: string) {
   emit('select', category, skill)
+}
+
+function categoryLabel(name: string) {
+  return getSkillCategoryLabel(name, locale.value)
+}
+
+function skillLabel(name: string) {
+  const skill = props.categories.flatMap(cat => cat.skills).find(item => item.name === name)
+  return getSkillLabel(name, locale.value, skill)
 }
 
 async function handleToggle(category: string, skillName: string, newEnabled: boolean) {
@@ -79,14 +108,14 @@ async function handleToggle(category: string, skillName: string, newEnabled: boo
           width="12" height="12" viewBox="0 0 24 24" fill="none"
           stroke="currentColor" stroke-width="2"
           class="category-arrow"
-          :class="{ collapsed: collapsedCategories.has(cat.name) }"
+          :class="{ collapsed: isCategoryCollapsed(cat.name) }"
         >
           <polyline points="6 9 12 15 18 9" />
         </svg>
-        <span class="category-name">{{ cat.name }}</span>
+        <span class="category-name">{{ categoryLabel(cat.name) }}</span>
         <span class="category-count">{{ cat.skills.length }}</span>
       </button>
-      <div v-if="!collapsedCategories.has(cat.name)" class="category-skills">
+      <div v-if="!isCategoryCollapsed(cat.name)" class="category-skills">
         <button
           v-for="skill in cat.skills"
           :key="skill.name"
@@ -97,7 +126,8 @@ async function handleToggle(category: string, skillName: string, newEnabled: boo
           @click="handleSelect(cat.name, skill.name)"
         >
           <div class="skill-info">
-            <span class="skill-name">{{ skill.name }}</span>
+            <span class="skill-name">{{ skillLabel(skill.name) }}</span>
+            <span class="skill-slug">{{ skill.name }}</span>
             <span v-if="skill.description" class="skill-desc">{{ skill.description }}</span>
           </div>
           <NSwitch
@@ -219,6 +249,14 @@ async function handleToggle(category: string, skillName: string, newEnabled: boo
 }
 
 .skill-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skill-slug {
+  font-size: 11px;
+  color: $text-muted;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

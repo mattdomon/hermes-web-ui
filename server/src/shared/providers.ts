@@ -199,7 +199,37 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     label: 'OpenRouter',
     value: 'openrouter',
     base_url: 'https://openrouter.ai/api/v1',
-    models: [],
+    models: [
+      'meta-llama/llama-3-8b-instruct:free',
+      'mistralai/mistral-7b-instruct:free',
+      'openchat/openchat-7b:free',
+      'qwen/qwen2-7b-instruct:free',
+      'deepseek/deepseek-chat-v3:free',
+      'qwen/qwen3.6-plus:free',
+    ],
+  },
+  {
+    label: 'ClaudeAgent',
+    value: 'claudeagent',
+    base_url: 'https://claudeagent.com.cn/v1',
+    models: [
+      'claude-sonnet-4-6',
+      'claude-opus-4-6',
+      'claude-sonnet-4-5',
+      'gpt-5.4',
+      'gpt-5.4-mini',
+      'gemini-3.1-pro-preview',
+      'gemini-3-flash-preview',
+      'gpt-5.1-codex-mini',
+      'claude-3-5-haiku-latest',
+      'claude-haiku-4-5',
+    ],
+  },
+  {
+    label: 'ZhiWen',
+    value: 'zhiwen',
+    base_url: 'https://www.aizhiwen.top/v1',
+    models: ['gpt-5.4'],
   },
 ]
 

@@ -1,11 +1,19 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { NModal, NForm, NFormItem, NInput, NButton, NSelect, useMessage } from 'naive-ui'
+import { ref, watch, onMounted } from 'vue'
+import { NModal, NForm, NFormItem, NInput, NButton, NSelect, useMessage, NAutoComplete, NCheckbox } from 'naive-ui'
 import { useModelsStore } from '@/stores/models'
 import { PROVIDER_PRESETS } from '@/shared/providers'
 import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
+
+const props = withDefaults(defineProps<{
+  mode?: 'create' | 'edit'
+  providerKey?: string
+}>(), {
+  mode: 'create',
+  providerKey: '',
+})
 
 const emit = defineEmits<{
   close: []
@@ -18,6 +26,8 @@ const message = useMessage()
 const showModal = ref(true)
 const loading = ref(false)
 const fetchingModels = ref(false)
+const testingConnection = ref(false)
+const initializing = ref(false)
 
 const providerType = ref<'preset' | 'custom'>('preset')
 const selectedPreset = ref<string | null>(null)
@@ -27,10 +37,12 @@ const formData = ref({
   api_key: '',
   model: '',
 })
+const setAsPrimaryModel = ref(false)
 
 const modelOptions = ref<Array<{ label: string; value: string }>>([])
 
 const PRESET_PROVIDERS = PROVIDER_PRESETS as any[]
+const isEditMode = props.mode === 'edit'
 
 function autoGenerateName(url: string): string {
   const clean = url.replace(/^https?:\/\//, '').replace(/\/v1\/?$/, '')
@@ -57,15 +69,37 @@ watch(selectedPreset, (val) => {
 })
 
 watch(() => formData.value.base_url, (url) => {
-  if (providerType.value === 'custom' && url.trim()) {
+  if (providerType.value === 'custom' && !isEditMode && url.trim() && !formData.value.name.trim()) {
     formData.value.name = autoGenerateName(url.trim())
   }
 })
 
 watch(providerType, () => {
+  if (isEditMode) return
   modelOptions.value = []
   formData.value = { name: '', base_url: '', api_key: '', model: '' }
   selectedPreset.value = null
+})
+
+onMounted(async () => {
+  if (!isEditMode || !props.providerKey) return
+
+  initializing.value = true
+  try {
+    const provider = await modelsStore.getProviderConfig(props.providerKey)
+    formData.value = {
+      name: provider.name,
+      base_url: provider.base_url,
+      api_key: provider.api_key,
+      model: provider.model,
+    }
+    modelOptions.value = provider.models.map(m => ({ label: m, value: m }))
+  } catch (e: any) {
+    message.error(e.message)
+    handleClose()
+  } finally {
+    initializing.value = false
+  }
 })
 
 async function fetchModels() {
@@ -99,13 +133,47 @@ async function fetchModels() {
   }
 }
 
+async function testConnection() {
+  if (!formData.value.base_url.trim()) {
+    message.warning(t('models.enterBaseUrl'))
+    return
+  }
+  if (!formData.value.api_key.trim()) {
+    message.warning(t('models.apiKeyRequired'))
+    return
+  }
+
+  testingConnection.value = true
+  try {
+    const result = await modelsStore.testProviderDraft({
+      base_url: formData.value.base_url.trim(),
+      api_key: formData.value.api_key.trim(),
+      model: formData.value.model || undefined,
+      models: modelOptions.value.map(option => option.value),
+    })
+    modelOptions.value = result.models.map(m => ({ label: m, value: m }))
+    if (result.models.length > 0 && (!formData.value.model || !result.models.includes(formData.value.model))) {
+      formData.value.model = result.models[0]
+    }
+    message.success(t('models.connectionSucceeded', { count: result.count }))
+  } catch (e: any) {
+    message.error(t('models.connectionFailed') + ': ' + e.message)
+  } finally {
+    testingConnection.value = false
+  }
+}
+
 async function handleSave() {
-  if (providerType.value === 'preset' && !selectedPreset.value) {
+  if (!isEditMode && providerType.value === 'preset' && !selectedPreset.value) {
     message.warning(t('models.selectProviderRequired'))
     return
   }
   if (!formData.value.base_url.trim()) {
     message.warning(t('models.baseUrlRequired'))
+    return
+  }
+  if (!formData.value.name.trim()) {
+    message.warning(t('models.nameRequired'))
     return
   }
   if (!formData.value.api_key.trim()) {
@@ -123,14 +191,27 @@ async function handleSave() {
       ? (PRESET_PROVIDERS.find(p => p.value === selectedPreset.value)?.value || null)
       : null
 
-    await modelsStore.addProvider({
-      name: formData.value.name.trim(),
-      base_url: formData.value.base_url.trim(),
-      api_key: formData.value.api_key.trim(),
-      model: formData.value.model,
-      providerKey,
-    })
-    message.success(t('models.providerAdded'))
+    if (isEditMode && props.providerKey) {
+      await modelsStore.updateProvider(props.providerKey, {
+        name: formData.value.name.trim(),
+        base_url: formData.value.base_url.trim(),
+        api_key: formData.value.api_key.trim(),
+        model: formData.value.model,
+      })
+      message.success(t('models.providerUpdated'))
+    } else {
+      const result = await modelsStore.addProvider({
+        name: formData.value.name.trim(),
+        base_url: formData.value.base_url.trim(),
+        api_key: formData.value.api_key.trim(),
+        model: formData.value.model,
+        providerKey,
+      })
+      if (setAsPrimaryModel.value) {
+        await modelsStore.setDefaultModel(formData.value.model, result.provider)
+      }
+      message.success(t('models.providerAdded'))
+    }
     emit('saved')
   } catch (e: any) {
     message.error(e.message)
@@ -149,13 +230,13 @@ function handleClose() {
   <NModal
     v-model:show="showModal"
     preset="card"
-    :title="t('models.addProvider')"
+    :title="isEditMode ? t('models.editProvider') : t('models.addProvider')"
     :style="{ width: 'min(520px, calc(100vw - 32px))' }"
     :mask-closable="!loading"
     @after-leave="emit('close')"
   >
-    <NForm label-placement="top">
-      <NFormItem :label="t('models.providerType')">
+    <NForm v-if="!initializing" label-placement="top">
+      <NFormItem v-if="!isEditMode" :label="t('models.providerType')">
         <div style="display: flex; gap: 12px">
           <NButton
             :type="providerType === 'preset' ? 'primary' : 'default'"
@@ -187,7 +268,12 @@ function handleClose() {
         <NInput
           v-model:value="formData.name"
           :placeholder="t('models.autoGeneratedName')"
-          disabled
+        />
+      </NFormItem>
+
+      <NFormItem v-if="isEditMode" :label="t('models.name')">
+        <NInput
+          v-model:value="formData.name"
         />
       </NFormItem>
 
@@ -195,7 +281,7 @@ function handleClose() {
         <NInput
           v-model:value="formData.base_url"
           :placeholder="t('models.baseUrlPlaceholder')"
-          :disabled="providerType === 'preset'"
+          :disabled="!isEditMode && providerType === 'preset'"
         />
       </NFormItem>
 
@@ -209,16 +295,16 @@ function handleClose() {
       </NFormItem>
 
       <NFormItem :label="t('models.defaultModel')" required>
-        <div style="display: flex; gap: 8px; width: 100%">
-          <NSelect
+        <div style="display: flex; gap: 8px; width: 100%; align-items: flex-start">
+          <NAutoComplete
             v-model:value="formData.model"
             :options="modelOptions"
-            filterable
-            :placeholder="t('models.selectModel')"
+            :placeholder="t('models.modelInputPlaceholder')"
+            clearable
             style="flex: 1"
           />
           <NButton
-            v-if="providerType === 'custom' || (providerType === 'preset' && modelOptions.length === 0)"
+            v-if="isEditMode || providerType === 'custom' || (providerType === 'preset' && modelOptions.length === 0)"
             :loading="fetchingModels"
             @click="fetchModels"
           >
@@ -226,13 +312,23 @@ function handleClose() {
           </NButton>
         </div>
       </NFormItem>
+
+      <NFormItem v-if="!isEditMode">
+        <NCheckbox v-model:checked="setAsPrimaryModel">
+          {{ t('models.setAsPrimaryAfterSave') }}
+        </NCheckbox>
+      </NFormItem>
     </NForm>
+    <div v-else>{{ t('common.loading') }}</div>
 
     <template #footer>
       <div class="modal-footer">
+        <NButton :loading="testingConnection" @click="testConnection">
+          {{ t('models.testConnection') }}
+        </NButton>
         <NButton @click="handleClose">{{ t('common.cancel') }}</NButton>
         <NButton type="primary" :loading="loading" @click="handleSave">
-          {{ t('common.add') }}
+          {{ isEditMode ? t('common.save') : t('common.add') }}
         </NButton>
       </div>
     </template>

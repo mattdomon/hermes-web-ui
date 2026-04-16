@@ -8,6 +8,21 @@ const { t } = useI18n()
 
 const appStore = useAppStore()
 
+function encodeModelValue(provider: string, model: string) {
+  return `${provider}::${model}`
+}
+
+function decodeModelValue(value: string) {
+  const separatorIndex = value.indexOf('::')
+  if (separatorIndex === -1) {
+    return { provider: '', model: value }
+  }
+  return {
+    provider: value.slice(0, separatorIndex),
+    model: value.slice(separatorIndex + 2),
+  }
+}
+
 const options = computed(() =>
   appStore.modelGroups.map(g => ({
     label: g.label,
@@ -15,14 +30,21 @@ const options = computed(() =>
     key: g.provider,
     children: g.models.map(m => ({
       label: m,
-      value: m,
+      value: encodeModelValue(g.provider, m),
     })),
   })),
 )
 
+const selectedValue = computed(() =>
+  appStore.selectedProvider && appStore.selectedModel
+    ? encodeModelValue(appStore.selectedProvider, appStore.selectedModel)
+    : null,
+)
+
 function handleChange(value: string | number | Array<string | number>) {
   if (typeof value === 'string') {
-    appStore.switchModel(value)
+    const { provider, model } = decodeModelValue(value)
+    appStore.switchModel(model, provider)
   }
 }
 </script>
@@ -31,7 +53,7 @@ function handleChange(value: string | number | Array<string | number>) {
   <div class="model-selector">
     <div class="model-label">{{ t('models.title') }}</div>
     <NSelect
-      :value="appStore.selectedModel"
+      :value="selectedValue"
       :options="options"
       size="small"
       @update:value="handleChange"

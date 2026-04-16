@@ -3,8 +3,9 @@ import { ref, watch } from 'vue'
 import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
 import { fetchSkillContent, fetchSkillFiles, type SkillFileEntry } from '@/api/skills'
 import { useI18n } from 'vue-i18n'
+import { getSkillCategoryLabel, getSkillLabel } from '@/lib/skill-labels'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const props = defineProps<{
   category: string
@@ -68,15 +69,24 @@ function backToSkill() {
 }
 
 watch(() => `${props.category}/${props.skill}`, loadSkill, { immediate: true })
+
+function categoryLabel(name: string) {
+  return getSkillCategoryLabel(name, locale.value)
+}
+
+function skillLabel(name: string) {
+  return getSkillLabel(name, locale.value)
+}
 </script>
 
 <template>
   <div class="skill-detail">
     <!-- Skill title -->
     <div class="detail-title">
-      <span class="detail-category">{{ category }}</span>
+      <span class="detail-category">{{ categoryLabel(category) }}</span>
       <span class="detail-separator">/</span>
-      <span class="detail-name">{{ skill }}</span>
+      <span class="detail-name">{{ skillLabel(skill) }}</span>
+      <span class="detail-slug">{{ skill }}</span>
     </div>
 
     <div v-if="loading && !content" class="detail-loading">{{ t('common.loading') }}</div>
@@ -88,7 +98,7 @@ watch(() => `${props.category}/${props.skill}`, loadSkill, { immediate: true })
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polyline points="15 18 9 12 15 6" />
           </svg>
-          {{ t('skills.backTo') }} {{ skill }}
+          {{ t('skills.backTo') }} {{ skillLabel(skill) }}
         </button>
         <span class="breadcrumb-path">{{ viewingFile }}</span>
       </div>
@@ -151,6 +161,12 @@ watch(() => `${props.category}/${props.skill}`, loadSkill, { immediate: true })
 .detail-name {
   color: $text-primary;
   font-weight: 600;
+}
+
+.detail-slug {
+  color: $text-muted;
+  font-size: 12px;
+  margin-left: 8px;
 }
 
 .detail-loading {

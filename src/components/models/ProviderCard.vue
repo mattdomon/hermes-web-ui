@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { NButton, useMessage, useDialog } from 'naive-ui'
 import type { AvailableModelGroup } from '@/api/system'
 import { useModelsStore } from '@/stores/models'
 import { useI18n } from 'vue-i18n'
+import ProviderFormModal from './ProviderFormModal.vue'
 
 const props = defineProps<{ provider: AvailableModelGroup }>()
 
@@ -11,6 +12,8 @@ const { t } = useI18n()
 const modelsStore = useModelsStore()
 const message = useMessage()
 const dialog = useDialog()
+const showEditModal = ref(false)
+const testing = ref(false)
 
 const isCustom = computed(() => props.provider.provider.startsWith('custom:'))
 const displayName = computed(() => props.provider.label)
@@ -30,6 +33,18 @@ async function handleDelete() {
       }
     },
   })
+}
+
+async function handleTest() {
+  testing.value = true
+  try {
+    const result = await modelsStore.testProvider(props.provider.provider)
+    message.success(t('models.connectionSucceeded', { count: result.count }))
+  } catch (e: any) {
+    message.error(t('models.connectionFailed') + ': ' + e.message)
+  } finally {
+    testing.value = false
+  }
 }
 </script>
 
@@ -54,8 +69,18 @@ async function handleDelete() {
     </div>
 
     <div class="card-actions">
+      <NButton size="tiny" quaternary :loading="testing" @click="handleTest">{{ t('models.testConnection') }}</NButton>
+      <NButton size="tiny" quaternary @click="showEditModal = true">{{ t('common.edit') }}</NButton>
       <NButton size="tiny" quaternary type="error" @click="handleDelete">{{ t('common.delete') }}</NButton>
     </div>
+
+    <ProviderFormModal
+      v-if="showEditModal"
+      mode="edit"
+      :provider-key="provider.provider"
+      @close="showEditModal = false"
+      @saved="showEditModal = false"
+    />
   </div>
 </template>
 

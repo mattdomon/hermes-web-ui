@@ -60,6 +60,11 @@ const router = createRouter({
       name: 'terminal',
       component: () => import('@/views/TerminalView.vue'),
     },
+    {
+      path: '/agents',
+      name: 'agents',
+      component: () => import('@/views/AgentsView.vue'),
+    },
   ],
 })
 

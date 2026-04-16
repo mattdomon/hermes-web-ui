@@ -9,6 +9,7 @@ export const useAppStore = defineStore('app', () => {
   const serverVersion = ref('')
   const modelGroups = ref<AvailableModelGroup[]>([])
   const selectedModel = ref('')
+  const selectedProvider = ref('')
   const healthPollTimer = ref<ReturnType<typeof setInterval>>()
 
   // Settings
@@ -31,6 +32,7 @@ export const useAppStore = defineStore('app', () => {
       const res = await fetchAvailableModels()
       modelGroups.value = res.groups
       selectedModel.value = res.default
+      selectedProvider.value = res.provider || ''
     } catch {
       // ignore
     }
@@ -43,6 +45,7 @@ export const useAppStore = defineStore('app', () => {
       const provider = providerOverride || group?.provider || ''
       await updateDefaultModel({ default: modelId, provider })
       selectedModel.value = modelId
+      selectedProvider.value = provider
     } catch (err: any) {
       console.error('Failed to switch model:', err)
     }
@@ -77,6 +80,7 @@ export const useAppStore = defineStore('app', () => {
     serverVersion,
     modelGroups,
     selectedModel,
+    selectedProvider,
     streamEnabled,
     sessionPersistence,
     maxTokens,

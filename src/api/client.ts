@@ -52,7 +52,17 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
-    throw new Error(`API Error ${res.status}: ${text || res.statusText}`)
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed?.error) {
+        throw new Error(String(parsed.error))
+      }
+    } catch (parseErr) {
+      if (parseErr instanceof Error && parseErr.message !== text) {
+        throw parseErr
+      }
+    }
+    throw new Error(text || res.statusText)
   }
 
   return res.json()

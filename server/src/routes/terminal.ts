@@ -1,16 +1,37 @@
 import { WebSocketServer } from 'ws'
 import type { Server as HttpServer } from 'http'
-import { existsSync } from 'fs'
+import { chmodSync, existsSync } from 'fs'
+import { join } from 'path'
 import * as pty from 'node-pty'
 import { getToken } from '../services/auth'
 
 // ─── Shell detection ────────────────────────────────────────────
+
+function ensureNodePtyRuntimeReady() {
+  const helper = join(
+    process.cwd(),
+    'node_modules',
+    'node-pty',
+    'prebuilds',
+    `${process.platform}-${process.arch}`,
+    process.platform === 'win32' ? 'winpty-agent.exe' : 'spawn-helper',
+  )
+
+  if (!existsSync(helper)) return
+
+  try {
+    chmodSync(helper, 0o755)
+  } catch (err: any) {
+    console.warn(`[Terminal] Failed to chmod node-pty helper "${helper}": ${err.message}`)
+  }
+}
 
 function findShell(): string {
   const candidates = [
     process.env.SHELL,
     '/bin/zsh',
     '/bin/bash',
+    '/bin/sh',
     process.platform === 'win32' ? 'powershell.exe' : null,
     process.platform === 'win32' ? 'cmd.exe' : null,
   ].filter(Boolean) as string[]
@@ -50,6 +71,7 @@ function generateId(): string {
 function createSession(shell: string): PtySession {
   const id = generateId()
   let ptyProcess: pty.IPty
+  ensureNodePtyRuntimeReady()
   try {
     ptyProcess = pty.spawn(shell, [], {
       name: 'xterm-color',
@@ -76,6 +98,7 @@ function createSession(shell: string): PtySession {
 
 export function setupTerminalWebSocket(httpServer: HttpServer) {
   const wss = new WebSocketServer({ noServer: true })
+  ensureNodePtyRuntimeReady()
   const defaultShell = findShell()
 
   httpServer.on('upgrade', async (req, socket, head) => {

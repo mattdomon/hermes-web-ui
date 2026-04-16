@@ -14,6 +14,7 @@ import { logRoutes } from './routes/logs'
 import { fsRoutes } from './routes/filesystem'
 import { configRoutes } from './routes/config'
 import { weixinRoutes } from './routes/weixin'
+import { agentsRoutes } from './routes/agents'
 import { setupTerminalWebSocket } from './routes/terminal'
 import * as hermesCli from './services/hermes-cli'
 import { getToken, authMiddleware } from './services/auth'
@@ -51,6 +52,7 @@ export async function bootstrap() {
   app.use(fsRoutes.routes())
   app.use(configRoutes.routes())
   app.use(weixinRoutes.routes())
+  app.use(agentsRoutes.routes())
 
   // health
   app.use(async (ctx, next) => {

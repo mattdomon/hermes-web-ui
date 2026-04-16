@@ -4,6 +4,7 @@ import { NButton, NSpin } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import ProvidersPanel from '@/components/models/ProvidersPanel.vue'
 import ProviderFormModal from '@/components/models/ProviderFormModal.vue'
+import ModelRoutingPanel from '@/components/models/ModelRoutingPanel.vue'
 import { useModelsStore } from '@/stores/models'
 
 const { t } = useI18n()
@@ -39,6 +40,8 @@ async function handleSaved() {
         {{ t('models.addProvider') }}
       </NButton>
     </header>
+
+    <ModelRoutingPanel />
 
     <div class="models-content">
       <NSpin :show="modelsStore.loading && modelsStore.providers.length === 0">

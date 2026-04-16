@@ -4,6 +4,8 @@ export interface SkillInfo {
   name: string
   description: string
   enabled?: boolean
+  display_name?: string
+  display_name_zh?: string
 }
 
 export interface SkillCategory {

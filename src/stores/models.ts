@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import * as systemApi from '@/api/system'
-import type { AvailableModelGroup, CustomProvider } from '@/api/system'
+import type { AvailableModelGroup, CustomProvider, ProviderConfig, ProviderTestResponse } from '@/api/system'
 import { useAppStore } from './app'
 
 export const useModelsStore = defineStore('models', () => {
@@ -50,10 +50,11 @@ export const useModelsStore = defineStore('models', () => {
   }
 
   async function addProvider(data: CustomProvider) {
-    await systemApi.addCustomProvider(data)
+    const result = await systemApi.addCustomProvider(data)
     await fetchProviders()
     const appStore = useAppStore()
-    appStore.loadModels()
+    await appStore.loadModels()
+    return result
   }
 
   async function removeProvider(name: string) {
@@ -61,6 +62,35 @@ export const useModelsStore = defineStore('models', () => {
     await fetchProviders()
     const appStore = useAppStore()
     appStore.loadModels()
+  }
+
+  async function getProviderConfig(name: string): Promise<ProviderConfig> {
+    return systemApi.fetchProviderConfig(name)
+  }
+
+  async function updateProvider(name: string, data: {
+    name: string
+    base_url: string
+    api_key: string
+    model: string
+  }) {
+    await systemApi.updateProviderConfig(name, data)
+    await fetchProviders()
+    const appStore = useAppStore()
+    appStore.loadModels()
+  }
+
+  async function testProvider(name: string): Promise<ProviderTestResponse> {
+    return systemApi.testStoredProvider(name)
+  }
+
+  async function testProviderDraft(data: {
+    base_url: string
+    api_key: string
+    model?: string
+    models?: string[]
+  }): Promise<ProviderTestResponse> {
+    return systemApi.testProviderConfig(data)
   }
 
   return {
@@ -74,5 +104,9 @@ export const useModelsStore = defineStore('models', () => {
     setDefaultModel,
     addProvider,
     removeProvider,
+    getProviderConfig,
+    updateProvider,
+    testProvider,
+    testProviderDraft,
   }
 })
