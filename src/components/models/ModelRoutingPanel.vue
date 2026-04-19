@@ -2,7 +2,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { NButton, NCard, NSelect, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
-import { fetchModelRouting, updateModelRouting } from '@/api/system'
+import {
+  fetchModelRouting,
+  updateModelRouting,
+  type ModelRoutingResponse,
+  type ReasoningEffort,
+} from '@/api/system'
 import { useModelsStore } from '@/stores/models'
 import { useAppStore } from '@/stores/app'
 
@@ -18,13 +23,38 @@ const primaryProvider = ref('')
 const primaryModel = ref('')
 const fallbackProvider = ref('')
 const fallbackModel = ref('')
+const primaryProviderLabel = ref('')
+const fallbackProviderLabel = ref('')
+const reasoningEffort = ref<ReasoningEffort>('')
 
-const providerOptions = computed(() =>
-  modelsStore.providers.map(group => ({
-    label: group.label,
+const providerOptions = computed(() => {
+  const labelCounts = modelsStore.providers.reduce((acc, group) => {
+    acc.set(group.label, (acc.get(group.label) || 0) + 1)
+    return acc
+  }, new Map<string, number>())
+
+  const options = modelsStore.providers.map(group => ({
+    label: (labelCounts.get(group.label) || 0) > 1
+      ? `${group.label} (${group.provider})`
+      : group.label,
     value: group.provider,
-  })),
-)
+  }))
+
+  const ensureOption = (provider: string, label: string) => {
+    if (!provider || options.some(option => option.value === provider)) {
+      return
+    }
+    options.unshift({
+      label: label || provider,
+      value: provider,
+    })
+  }
+
+  ensureOption(primaryProvider.value, primaryProviderLabel.value)
+  ensureOption(fallbackProvider.value, fallbackProviderLabel.value)
+
+  return options
+})
 
 function getModelsForProvider(provider: string) {
   const group = modelsStore.providers.find(item => item.provider === provider)
@@ -44,6 +74,29 @@ const fallbackModelOptions = computed(() =>
     value: model,
   })),
 )
+
+const reasoningEffortOptions = computed(() => ([
+  { label: t('models.reasoningEffortDefault'), value: '' },
+  { label: t('models.reasoningEffortNone'), value: 'none' },
+  { label: t('models.reasoningEffortMinimal'), value: 'minimal' },
+  { label: t('models.reasoningEffortLow'), value: 'low' },
+  { label: t('models.reasoningEffortMedium'), value: 'medium' },
+  { label: t('models.reasoningEffortHigh'), value: 'high' },
+  { label: t('models.reasoningEffortXHigh'), value: 'xhigh' },
+]))
+
+function applyRouting(data: ModelRoutingResponse) {
+  primaryProvider.value = data.primary.provider || ''
+  primaryModel.value = data.primary.model || ''
+  fallbackProvider.value = data.fallback.provider || ''
+  fallbackModel.value = data.fallback.model || ''
+  primaryProviderLabel.value = data.primary.provider_label || ''
+  fallbackProviderLabel.value = data.fallback.provider_label || ''
+  reasoningEffort.value = data.reasoning_effort || ''
+
+  syncModelSelection('primary', primaryProvider.value)
+  syncModelSelection('fallback', fallbackProvider.value)
+}
 
 function handlePrimaryProviderChange(value: string | null) {
   primaryProvider.value = String(value || '')
@@ -67,6 +120,10 @@ function handleFallbackModelChange(value: string | null) {
   fallbackModel.value = String(value || '')
 }
 
+function handleReasoningEffortChange(value: string | null) {
+  reasoningEffort.value = (value || '') as ReasoningEffort
+}
+
 function syncModelSelection(kind: 'primary' | 'fallback', provider: string) {
   const models = getModelsForProvider(provider)
   const current = kind === 'primary' ? primaryModel : fallbackModel
@@ -81,14 +138,7 @@ async function loadRouting() {
     if (modelsStore.providers.length === 0) {
       await modelsStore.fetchProviders()
     }
-    const data = await fetchModelRouting()
-    primaryProvider.value = data.primary.provider || ''
-    primaryModel.value = data.primary.model || ''
-    fallbackProvider.value = data.fallback.provider || ''
-    fallbackModel.value = data.fallback.model || ''
-
-    syncModelSelection('primary', primaryProvider.value)
-    syncModelSelection('fallback', fallbackProvider.value)
+    applyRouting(await fetchModelRouting())
   } catch (err: any) {
     message.error(err.message)
   } finally {
@@ -107,7 +157,7 @@ async function handleSave() {
     const primaryGroup = modelsStore.providers.find(item => item.provider === primaryProvider.value)
     const fallbackGroup = modelsStore.providers.find(item => item.provider === fallbackProvider.value)
 
-    await updateModelRouting({
+    const savedRouting = await updateModelRouting({
       primary: {
         provider: primaryProvider.value,
         model: primaryModel.value,
@@ -120,12 +170,14 @@ async function handleSave() {
           base_url: fallbackGroup?.base_url || '',
         }
         : { provider: '', model: '', base_url: '' },
+      reasoning_effort: reasoningEffort.value,
     })
 
     await Promise.all([
       modelsStore.fetchProviders(),
       appStore.loadModels(),
     ])
+    applyRouting(savedRouting)
     message.success(t('models.routingSavedEffectiveNextRequest'))
   } catch (err: any) {
     message.error(err.message)
@@ -177,6 +229,18 @@ onMounted(loadRouting)
           @update:value="handleFallbackModelChange"
         />
       </div>
+
+      <div class="routing-block routing-block--wide">
+        <div class="routing-label">{{ t('models.reasoningEffort') }}</div>
+        <NSelect
+          :value="reasoningEffort"
+          :options="reasoningEffortOptions"
+          :loading="loading"
+          :placeholder="t('models.selectReasoningEffort')"
+          @update:value="handleReasoningEffortChange"
+        />
+        <div class="routing-hint">{{ t('models.reasoningEffortHint') }}</div>
+      </div>
     </div>
 
     <template #footer>
@@ -207,10 +271,20 @@ onMounted(loadRouting)
   gap: 10px;
 }
 
+.routing-block--wide {
+  grid-column: 1 / -1;
+}
+
 .routing-label {
   font-size: 13px;
   font-weight: 600;
   color: $text-primary;
+}
+
+.routing-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: $text-secondary;
 }
 
 .routing-footer {

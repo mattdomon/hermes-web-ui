@@ -6,10 +6,23 @@ import { homedir } from 'os'
 import YAML from 'js-yaml'
 import { restartGateway } from '../services/hermes-cli'
 
-// Platform sections that require gateway restart after config change
-const PLATFORM_SECTIONS = new Set([
+const GATEWAY_PLATFORM_SECTIONS = new Set([
+  'platforms',
   'telegram', 'discord', 'slack', 'whatsapp', 'matrix',
   'weixin', 'wecom', 'feishu', 'dingtalk',
+])
+
+const AGENT_FIELDS_REQUIRING_GATEWAY_RESTART = new Set([
+  'max_turns',
+  'gateway_timeout',
+  'gateway_timeout_warning',
+  'gateway_notify_interval',
+  'restart_drain_timeout',
+  'tool_use_enforcement',
+])
+
+const DISPLAY_FIELDS_REQUIRING_GATEWAY_RESTART = new Set([
+  'busy_input_mode',
 ])
 
 const configPath = resolve(homedir(), '.hermes/config.yaml')
@@ -77,6 +90,60 @@ function getNested(obj: Record<string, any>, path: string): any {
     cur = cur[p]
   }
   return cur
+}
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function mergeConfigValues(current: unknown, patch: unknown): any {
+  if (!isPlainObject(patch)) {
+    return patch
+  }
+
+  const base = isPlainObject(current) ? current : {}
+  const next: Record<string, any> = { ...base }
+
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue
+    next[key] = isPlainObject(value) && isPlainObject(base[key])
+      ? mergeConfigValues(base[key], value)
+      : value
+  }
+
+  return next
+}
+
+async function buildConfigResponse(config?: Record<string, any>): Promise<Record<string, any>> {
+  const mergedConfig = JSON.parse(JSON.stringify(config || await readConfig())) as Record<string, any>
+  const envPlatforms = await readEnvPlatforms()
+
+  if (Object.keys(envPlatforms).length === 0) {
+    return mergedConfig
+  }
+
+  const existing = isPlainObject(mergedConfig.platforms) ? mergedConfig.platforms : {}
+  for (const [platform, vals] of Object.entries(envPlatforms)) {
+    existing[platform] = mergeConfigValues(existing[platform], vals)
+  }
+  mergedConfig.platforms = existing
+  return mergedConfig
+}
+
+function shouldRestartGatewayForSection(section: string, values: Record<string, any>): boolean {
+  if (GATEWAY_PLATFORM_SECTIONS.has(section) || section === 'memory' || section === 'session_reset') {
+    return true
+  }
+
+  if (section === 'agent') {
+    return Object.keys(values).some(key => AGENT_FIELDS_REQUIRING_GATEWAY_RESTART.has(key))
+  }
+
+  if (section === 'display') {
+    return Object.keys(values).some(key => DISPLAY_FIELDS_REQUIRING_GATEWAY_RESTART.has(key))
+  }
+
+  return false
 }
 
 async function readEnvPlatforms(): Promise<Record<string, any>> {
@@ -170,17 +237,7 @@ export const configRoutes = new Router()
 // GET /api/config — read config sections
 configRoutes.get('/api/config', async (ctx) => {
   try {
-    const config = await readConfig()
-    // Merge .env platform credentials into platforms section
-    const envPlatforms = await readEnvPlatforms()
-    if (Object.keys(envPlatforms).length > 0) {
-      // Deep-merge: env values fill in missing, don't overwrite config.yaml
-      const existing = config.platforms || {}
-      for (const [platform, vals] of Object.entries(envPlatforms)) {
-        existing[platform] = { ...(existing[platform] || {}), ...(vals as Record<string, any>) }
-      }
-      config.platforms = existing
-    }
+    const config = await buildConfigResponse()
     const { section, sections } = ctx.query
 
     if (section) {
@@ -216,13 +273,21 @@ configRoutes.put('/api/config', async (ctx) => {
 
   try {
     const config = await readConfig()
-    config[section] = { ...(config[section] || {}), ...values }
+    config[section] = mergeConfigValues(config[section], values)
     await writeConfig(config)
-    // Restart gateway for platform/channel config changes
-    if (PLATFORM_SECTIONS.has(section)) {
+
+    const restartedGateway = shouldRestartGatewayForSection(section, values)
+    if (restartedGateway) {
       await restartGateway()
     }
-    ctx.body = { success: true }
+
+    const savedConfig = await buildConfigResponse(config)
+    ctx.body = {
+      success: true,
+      section,
+      values: savedConfig[section] || {},
+      restarted_gateway: restartedGateway,
+    }
   } catch (err: any) {
     ctx.status = 500
     ctx.body = { error: err.message }
@@ -307,7 +372,15 @@ configRoutes.put('/api/config/credentials', async (ctx) => {
     // Restart gateway for platform credential changes
     await restartGateway()
 
-    ctx.body = { success: true }
+    const savedConfig = await buildConfigResponse(config)
+
+    ctx.body = {
+      success: true,
+      platform,
+      values: savedConfig.platforms?.[platform] || {},
+      platforms: savedConfig.platforms || {},
+      restarted_gateway: true,
+    }
   } catch (err: any) {
     ctx.status = 500
     ctx.body = { error: err.message }

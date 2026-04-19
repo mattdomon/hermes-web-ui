@@ -23,6 +23,26 @@ export const useSettingsStore = defineStore('settings', () => {
   const weixin = ref<Record<string, any>>({})
   const platforms = ref<Record<string, any>>({})
 
+  function applySectionValue(section: string, value: Record<string, any>) {
+    switch (section) {
+      case 'display': display.value = value as DisplayConfig; break
+      case 'agent': agent.value = value as AgentConfig; break
+      case 'memory': memory.value = value as MemoryConfig; break
+      case 'session_reset': sessionReset.value = value as SessionResetConfig; break
+      case 'privacy': privacy.value = value as PrivacyConfig; break
+      case 'telegram': telegram.value = value; break
+      case 'discord': discord.value = value; break
+      case 'slack': slack.value = value; break
+      case 'whatsapp': whatsapp.value = value; break
+      case 'matrix': matrix.value = value; break
+      case 'wecom': wecom.value = value; break
+      case 'feishu': feishu.value = value; break
+      case 'dingtalk': dingtalk.value = value; break
+      case 'weixin': weixin.value = value; break
+      case 'platforms': platforms.value = value; break
+    }
+  }
+
   async function fetchSettings() {
     loading.value = true
     try {
@@ -52,33 +72,9 @@ export const useSettingsStore = defineStore('settings', () => {
   async function saveSection(section: string, values: Record<string, any>) {
     saving.value = true
     try {
-      await configApi.updateConfigSection(section, values)
-    switch (section) {
-      case 'display': display.value = { ...display.value, ...values }; break
-      case 'agent': agent.value = { ...agent.value, ...values }; break
-      case 'memory': memory.value = { ...memory.value, ...values }; break
-      case 'session_reset': sessionReset.value = { ...sessionReset.value, ...values }; break
-      case 'privacy': privacy.value = { ...privacy.value, ...values }; break
-      case 'telegram': telegram.value = { ...telegram.value, ...values }; break
-      case 'discord': discord.value = { ...discord.value, ...values }; break
-      case 'slack': slack.value = { ...slack.value, ...values }; break
-      case 'whatsapp': whatsapp.value = { ...whatsapp.value, ...values }; break
-      case 'matrix': matrix.value = { ...matrix.value, ...values }; break
-      case 'wechat': case 'wecom': wecom.value = { ...wecom.value, ...values }; break
-      case 'feishu': feishu.value = { ...feishu.value, ...values }; break
-      case 'dingtalk': dingtalk.value = { ...dingtalk.value, ...values }; break
-      case 'weixin': weixin.value = { ...weixin.value, ...values }; break
-      case 'platforms': {
-        // Deep-merge each platform's credentials
-        for (const [key, val] of Object.entries(values)) {
-          platforms.value = {
-            ...platforms.value,
-            [key]: { ...(platforms.value[key] || {}), ...(val as Record<string, any>) },
-          }
-        }
-        break
-      }
-    }
+      const response = await configApi.updateConfigSection(section, values)
+      applySectionValue(section, response.values || {})
+      return response
     } finally {
       saving.value = false
     }

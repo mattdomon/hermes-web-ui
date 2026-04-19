@@ -45,6 +45,13 @@ export interface AvailableModelsResponse {
   groups: AvailableModelGroup[]
 }
 
+export interface ModelConfigSaveResponse {
+  success: boolean
+  default: string
+  provider: string
+  base_url: string
+}
+
 export interface CustomProvider {
   name: string
   base_url: string
@@ -77,13 +84,17 @@ export interface ProviderTestResponse {
 
 export interface ModelRoutingEntry {
   provider: string
+  provider_label?: string
   model: string
   base_url?: string
 }
 
+export type ReasoningEffort = '' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+
 export interface ModelRoutingResponse {
   primary: ModelRoutingEntry
   fallback: ModelRoutingEntry
+  reasoning_effort: ReasoningEffort
 }
 
 export async function checkHealth(): Promise<HealthResponse> {
@@ -107,8 +118,8 @@ export async function updateDefaultModel(data: {
   provider?: string
   base_url?: string
   api_key?: string
-}): Promise<void> {
-  await request('/api/config/model', {
+}): Promise<ModelConfigSaveResponse> {
+  return request<ModelConfigSaveResponse>('/api/config/model', {
     method: 'PUT',
     body: JSON.stringify(data),
   })
@@ -165,8 +176,8 @@ export async function fetchModelRouting(): Promise<ModelRoutingResponse> {
   return request<ModelRoutingResponse>('/api/config/model-routing')
 }
 
-export async function updateModelRouting(data: ModelRoutingResponse): Promise<void> {
-  await request('/api/config/model-routing', {
+export async function updateModelRouting(data: ModelRoutingResponse): Promise<ModelRoutingResponse> {
+  return request<ModelRoutingResponse>('/api/config/model-routing', {
     method: 'PUT',
     body: JSON.stringify(data),
   })

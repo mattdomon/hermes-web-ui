@@ -43,9 +43,10 @@ export const useAppStore = defineStore('app', () => {
       // Find the group containing this model to get provider info
       const group = modelGroups.value.find(g => g.models.includes(modelId))
       const provider = providerOverride || group?.provider || ''
-      await updateDefaultModel({ default: modelId, provider })
-      selectedModel.value = modelId
-      selectedProvider.value = provider
+      const saved = await updateDefaultModel({ default: modelId, provider })
+      selectedModel.value = saved.default
+      selectedProvider.value = saved.provider || provider
+      await loadModels()
     } catch (err: any) {
       console.error('Failed to switch model:', err)
     }

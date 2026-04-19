@@ -43,25 +43,32 @@ export const useModelsStore = defineStore('models', () => {
   }
 
   async function setDefaultModel(modelId: string, provider: string) {
-    await systemApi.updateDefaultModel({ default: modelId, provider })
-    defaultModel.value = modelId
+    const saved = await systemApi.updateDefaultModel({ default: modelId, provider })
+    defaultModel.value = saved.default
     const appStore = useAppStore()
-    appStore.loadModels()
+    await Promise.all([
+      fetchProviders(),
+      appStore.loadModels(),
+    ])
   }
 
   async function addProvider(data: CustomProvider) {
     const result = await systemApi.addCustomProvider(data)
-    await fetchProviders()
     const appStore = useAppStore()
-    await appStore.loadModels()
+    await Promise.all([
+      fetchProviders(),
+      appStore.loadModels(),
+    ])
     return result
   }
 
   async function removeProvider(name: string) {
     await systemApi.removeCustomProvider(name)
-    await fetchProviders()
     const appStore = useAppStore()
-    appStore.loadModels()
+    await Promise.all([
+      fetchProviders(),
+      appStore.loadModels(),
+    ])
   }
 
   async function getProviderConfig(name: string): Promise<ProviderConfig> {
@@ -75,9 +82,11 @@ export const useModelsStore = defineStore('models', () => {
     model: string
   }) {
     await systemApi.updateProviderConfig(name, data)
-    await fetchProviders()
     const appStore = useAppStore()
-    appStore.loadModels()
+    await Promise.all([
+      fetchProviders(),
+      appStore.loadModels(),
+    ])
   }
 
   async function testProvider(name: string): Promise<ProviderTestResponse> {

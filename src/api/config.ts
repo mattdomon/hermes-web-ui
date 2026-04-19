@@ -57,6 +57,21 @@ export interface AppConfig {
   [key: string]: any
 }
 
+export interface ConfigSectionSaveResponse {
+  success: boolean
+  section: string
+  values: Record<string, any>
+  restarted_gateway?: boolean
+}
+
+export interface PlatformCredentialsSaveResponse {
+  success: boolean
+  platform: string
+  values: Record<string, any>
+  platforms: Record<string, any>
+  restarted_gateway?: boolean
+}
+
 export async function fetchConfig(sections?: string[]): Promise<AppConfig> {
   const query = sections ? `?sections=${sections.join(',')}` : ''
   return request<AppConfig>(`/api/config${query}`)
@@ -65,8 +80,8 @@ export async function fetchConfig(sections?: string[]): Promise<AppConfig> {
 export async function updateConfigSection(
   section: string,
   values: Record<string, any>,
-): Promise<void> {
-  await request('/api/config', {
+): Promise<ConfigSectionSaveResponse> {
+  return request<ConfigSectionSaveResponse>('/api/config', {
     method: 'PUT',
     body: JSON.stringify({ section, values }),
   })
@@ -75,8 +90,8 @@ export async function updateConfigSection(
 export async function saveCredentials(
   platform: string,
   values: Record<string, any>,
-): Promise<void> {
-  await request('/api/config/credentials', {
+): Promise<PlatformCredentialsSaveResponse> {
+  return request<PlatformCredentialsSaveResponse>('/api/config/credentials', {
     method: 'PUT',
     body: JSON.stringify({ platform, values }),
   })

@@ -58,17 +58,40 @@ interface ModelRoutingEntry {
   provider: string
   model: string
   base_url?: string
+  provider_label?: string
 }
+
+interface ModelRoutingResponse {
+  primary: ModelRoutingEntry
+  fallback: ModelRoutingEntry
+  reasoning_effort: ReasoningEffort | ''
+}
+
+type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 
 const OPENCLAW_PROVIDER_PREFIX = 'openclaw:'
 const OPENCLAW_IMPORTED_PREFIX = 'custom:openclaw-'
+const GEMINI_OPENAI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai'
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+])
 
 function extractHttpStatus(error: unknown): number | null {
   const match = /HTTP\s+(\d+)/.exec(String((error as any)?.message || error || ''))
   return match ? Number(match[1]) : null
 }
 
-function formatConnectionError(error: unknown): string {
+function isGeminiCompatibleBaseUrl(baseUrl: string): boolean {
+  const normalized = normalizeProviderBaseUrl(baseUrl)
+  return normalized === GEMINI_OPENAI_BASE_URL
+}
+
+function formatConnectionError(error: unknown, baseUrl: string = ''): string {
   const message = String((error as any)?.message || error || 'Connection failed')
   const status = extractHttpStatus(error)
   if (status === 401) {
@@ -87,12 +110,49 @@ function formatConnectionError(error: unknown): string {
     return '连接失败：服务端拒绝了请求，请检查 Base URL、模型名称和接口兼容性。'
   }
   if (/timed out|timeout/i.test(message)) {
+    if (isGeminiCompatibleBaseUrl(baseUrl)) {
+      return '连接失败：访问 Google AI Studio 超时。请检查当前网络是否可直连 Google Gemini API；如果当前网络受限，请改用可访问 Google 的网络或 Gemini 中转地址。'
+    }
     return '连接失败：请求超时，请检查网络或稍后重试。'
   }
   if (/fetch failed|network|ECONNREFUSED|ENOTFOUND/i.test(message)) {
+    if (isGeminiCompatibleBaseUrl(baseUrl)) {
+      return '连接失败：当前网络无法访问 Google AI Studio / Gemini API。请确认这台机器能访问 `generativelanguage.googleapis.com`；如果当前网络受限，请使用代理、科学网络，或改填你自己的 Gemini 中转 OpenAI 兼容地址。'
+    }
     return '连接失败：无法访问该地址，请检查 Base URL、网络连通性或服务是否已启动。'
   }
   return `连接失败：${message}`
+}
+
+function normalizeProviderBaseUrl(baseUrl: string): string {
+  const trimmed = String(baseUrl || '').trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+
+  if (
+    /(^https?:\/\/)?generativelanguage\.googleapis\.com/i.test(trimmed)
+    || /(^https?:\/\/)?aistudio\.google\.com/i.test(trimmed)
+    || /(^https?:\/\/)?makersuite\.google\.com/i.test(trimmed)
+  ) {
+    return GEMINI_OPENAI_BASE_URL
+  }
+
+  return trimmed
+}
+
+function findPresetModelsByBaseUrl(baseUrl: string): string[] {
+  const normalized = normalizeProviderBaseUrl(baseUrl)
+  const preset = PROVIDER_PRESETS.find(item => normalizeProviderBaseUrl(item.base_url) === normalized)
+  return Array.isArray(preset?.models) ? preset.models.filter(Boolean) : []
+}
+
+function normalizeReasoningEffort(value: unknown): ReasoningEffort | '' {
+  const normalized = String(value || '').trim().toLowerCase()
+  if (!normalized) {
+    return ''
+  }
+  return VALID_REASONING_EFFORTS.has(normalized as ReasoningEffort)
+    ? normalized as ReasoningEffort
+    : ''
 }
 
 const authPath = resolve(homedir(), '.hermes', 'auth.json')
@@ -125,7 +185,7 @@ async function saveOpenClawConfig(config: OpenClawConfig): Promise<void> {
 }
 
 async function probeProviderModels(baseUrl: string, apiKey: string): Promise<string[]> {
-  const url = baseUrl.replace(/\/+$/, '') + '/models'
+  const url = normalizeProviderBaseUrl(baseUrl) + '/models'
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(8000),
@@ -141,7 +201,7 @@ async function probeProviderModels(baseUrl: string, apiKey: string): Promise<str
 }
 
 async function probeProviderChatCompletion(baseUrl: string, apiKey: string, model: string): Promise<void> {
-  const url = baseUrl.replace(/\/+$/, '') + '/chat/completions'
+  const url = normalizeProviderBaseUrl(baseUrl) + '/chat/completions'
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -169,6 +229,10 @@ async function testProviderReachability(
   model?: string,
   fallbackModels: string[] = [],
 ): Promise<ProviderTestResponse> {
+  const inferredFallbackModels = fallbackModels.length > 0
+    ? fallbackModels
+    : findPresetModelsByBaseUrl(baseUrl)
+
   try {
     const models = await probeProviderModels(baseUrl, apiKey)
     return {
@@ -180,12 +244,12 @@ async function testProviderReachability(
     }
   } catch (err: any) {
     const status = extractHttpStatus(err)
-    const fallbackModel = model || fallbackModels[0]
+    const fallbackModel = model || inferredFallbackModels[0]
 
     if ((status === 400 || status === 404) && fallbackModel) {
       try {
         await probeProviderChatCompletion(baseUrl, apiKey, fallbackModel)
-        const resultModels = fallbackModels.length > 0 ? fallbackModels : [fallbackModel]
+        const resultModels = inferredFallbackModels.length > 0 ? inferredFallbackModels : [fallbackModel]
         return {
           ok: true,
           models: resultModels,
@@ -205,11 +269,11 @@ async function testProviderReachability(
         if (modelsStatus === 404 && chatStatus === 400) {
           throw new Error('连接失败：`/models` 返回 404，`/chat/completions` 返回 400。请检查 Base URL 和模型名称是否正确。')
         }
-        throw new Error(formatConnectionError(chatErr))
+        throw new Error(formatConnectionError(chatErr, baseUrl))
       }
     }
 
-    throw new Error(formatConnectionError(err))
+    throw new Error(formatConnectionError(err, baseUrl))
   }
 }
 
@@ -218,7 +282,7 @@ function getOpenClawProviders(openClaw: OpenClawConfig | null) {
 
   return Object.entries(providers)
     .map(([providerKey, entry]) => {
-      const baseUrl = String(entry?.baseUrl || '').trim().replace(/\/+$/, '')
+      const baseUrl = normalizeProviderBaseUrl(String(entry?.baseUrl || ''))
       const apiKey = String(entry?.apiKey || '').trim()
       const models = Array.isArray(entry?.models)
         ? entry.models
@@ -251,6 +315,125 @@ async function fetchProviderModels(baseUrl: string, apiKey: string): Promise<str
   }
 }
 
+interface ConfiguredCustomProviderEntry {
+  provider_key: string | undefined
+  name: string
+  base_url: string
+  api_key: string | undefined
+  model: string | undefined
+}
+
+function getConfiguredCustomProviders(config: Record<string, any>): ConfiguredCustomProviderEntry[] {
+  if (!Array.isArray(config.custom_providers)) {
+    return []
+  }
+
+  return (config.custom_providers as any[])
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object') {
+        return null
+      }
+
+      const name = String(entry.name || '').trim()
+      const base_url = normalizeProviderBaseUrl(String(entry.base_url || ''))
+      if (!name || !base_url) {
+        return null
+      }
+
+      const provider_key = String(entry.provider_key || '').trim() || undefined
+
+      return {
+        provider_key,
+        name,
+        base_url,
+        api_key: String(entry.api_key || '').trim() || undefined,
+        model: String(entry.model || '').trim() || undefined,
+      }
+    })
+    .filter((entry): entry is ConfiguredCustomProviderEntry => Boolean(entry))
+}
+
+function findConfiguredCustomProvider(
+  providerKey: string,
+  baseUrl: string,
+  config: Record<string, any>,
+): ConfiguredCustomProviderEntry | null {
+  const providers = getConfiguredCustomProviders(config)
+  if (providers.length === 0) {
+    return null
+  }
+
+  const exactKeyMatch = providers.find(entry => entry.provider_key === providerKey)
+  if (exactKeyMatch) {
+    return exactKeyMatch
+  }
+
+  if (providerKey.startsWith('custom:')) {
+    const derivedKeyMatch = providers.find(entry => normalizeCustomProviderKey(entry.name) === providerKey)
+    if (derivedKeyMatch) {
+      return derivedKeyMatch
+    }
+  }
+
+  const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
+  if (!normalizedBaseUrl) {
+    return null
+  }
+
+  const baseUrlMatches = providers.filter(entry => entry.base_url === normalizedBaseUrl)
+  return baseUrlMatches.length === 1 ? baseUrlMatches[0] : null
+}
+
+function matchesConfiguredProviderEntry(entry: any, providerKey: string, fallbackName: string = ''): boolean {
+  if (!entry || typeof entry !== 'object') {
+    return false
+  }
+
+  const entryProviderKey = String(entry.provider_key || '').trim()
+  if (entryProviderKey) {
+    return entryProviderKey === providerKey
+  }
+
+  const entryName = String(entry.name || '').trim()
+  if (providerKey.startsWith('custom:') && entryName && normalizeCustomProviderKey(entryName) === providerKey) {
+    return true
+  }
+
+  return Boolean(fallbackName && entryName === fallbackName)
+}
+
+function resolveProviderDisplayLabel(
+  providerKey: string,
+  baseUrl: string,
+  config: Record<string, any>,
+  auth: AuthJson | null,
+): string {
+  if (!providerKey) {
+    return ''
+  }
+
+  const configuredProvider = findConfiguredCustomProvider(providerKey, baseUrl, config)
+  if (configuredProvider?.name) {
+    return configuredProvider.name
+  }
+
+  const authLabel = String(auth?.credential_pool?.[providerKey]?.[0]?.label || '').trim()
+  if (authLabel) {
+    return authLabel
+  }
+
+  if (providerKey.startsWith(OPENCLAW_PROVIDER_PREFIX)) {
+    return `OpenClaw / ${providerKey.slice(OPENCLAW_PROVIDER_PREFIX.length)}`
+  }
+
+  const preset = PROVIDER_PRESETS.find(item => item.value === providerKey)
+  if (preset?.label) {
+    return preset.label
+  }
+
+  return providerKey.replace(/^custom:/, '') || normalizeProviderBaseUrl(baseUrl)
+}
+
 async function resolveProviderConfig(
   poolKey: string,
   config: Record<string, any>,
@@ -259,11 +442,12 @@ async function resolveProviderConfig(
 ): Promise<ProviderConfigResponse | null> {
   const currentProvider = String(config.model?.provider || '').trim()
   const currentDefault = String(config.model?.default || '').trim()
+  const configuredProvider = findConfiguredCustomProvider(poolKey, '', config)
 
   if (poolKey.startsWith('openclaw:')) {
     const providerId = poolKey.slice('openclaw:'.length)
     const provider = openClaw?.models?.providers?.[providerId]
-    const baseUrl = String(provider?.baseUrl || '').trim().replace(/\/+$/, '')
+    const baseUrl = normalizeProviderBaseUrl(String(provider?.baseUrl || ''))
     const apiKey = String(provider?.apiKey || '').trim()
     const models = Array.isArray(provider?.models)
       ? provider!.models!.map(model => String(model?.id || '').trim()).filter(Boolean)
@@ -273,10 +457,12 @@ async function resolveProviderConfig(
       return null
     }
 
+    const label = resolveProviderDisplayLabel(poolKey, baseUrl, config, auth)
+
     return {
       provider: poolKey,
-      label: auth?.credential_pool?.[poolKey]?.[0]?.label || `OpenClaw / ${providerId}`,
-      name: auth?.credential_pool?.[poolKey]?.[0]?.label || `OpenClaw ${providerId}`,
+      label,
+      name: label,
       base_url: baseUrl,
       api_key: apiKey,
       model: currentProvider === poolKey && currentDefault ? currentDefault : (models[0] || ''),
@@ -285,30 +471,68 @@ async function resolveProviderConfig(
   }
 
   const entries = auth?.credential_pool?.[poolKey]
-  if (!Array.isArray(entries) || entries.length === 0) {
+  if ((!Array.isArray(entries) || entries.length === 0) && !configuredProvider) {
     return null
   }
 
-  const entry = entries.find(e => e.last_status !== 'exhausted') || entries[0]
-  const baseUrl = String(entry?.base_url || '').trim().replace(/\/+$/, '')
-  const apiKey = String(entry?.access_token || '').trim()
+  const entry = Array.isArray(entries) ? (entries.find(e => e.last_status !== 'exhausted') || entries[0]) : null
+  const baseUrl = configuredProvider?.base_url || normalizeProviderBaseUrl(String(entry?.base_url || ''))
+  const apiKey = configuredProvider?.api_key || String(entry?.access_token || '').trim()
   if (!baseUrl || !apiKey) {
     return null
   }
 
-  let models = PROVIDER_MODEL_CATALOG[poolKey] || []
+  let models = configuredProvider?.model ? [configuredProvider.model] : (PROVIDER_MODEL_CATALOG[poolKey] || [])
   if (models.length === 0) {
     models = await fetchProviderModels(baseUrl, apiKey)
   }
 
+  const label = resolveProviderDisplayLabel(poolKey, baseUrl, config, auth)
+
   return {
     provider: poolKey,
-    label: entry.label || poolKey.replace(/^custom:/, '') || baseUrl,
-    name: entry.label || poolKey.replace(/^custom:/, '') || baseUrl,
+    label,
+    name: label,
     base_url: baseUrl,
     api_key: apiKey,
-    model: currentProvider === poolKey && currentDefault ? currentDefault : (models[0] || ''),
+    model: currentProvider === poolKey && currentDefault
+      ? currentDefault
+      : (configuredProvider?.model || models[0] || ''),
     models,
+  }
+}
+
+async function buildModelRoutingResponse(
+  config: Record<string, any>,
+  auth: AuthJson | null,
+  openClaw: OpenClawConfig | null,
+): Promise<ModelRoutingResponse> {
+  const primaryProvider = String(config.model?.provider || '').trim()
+  const primaryModel = String(config.model?.default || '').trim()
+  const primaryBaseUrl = await resolveProviderBaseUrl(primaryProvider, auth, openClaw, config)
+    || normalizeProviderBaseUrl(String(config.model?.base_url || ''))
+
+  const fallbackRaw = Array.isArray(config.fallback_providers) ? config.fallback_providers[0] : null
+  const fallbackProvider = String(fallbackRaw?.provider || '').trim()
+  const fallbackModel = String(fallbackRaw?.model || '').trim()
+  const fallbackBaseUrl = await resolveProviderBaseUrl(fallbackProvider, auth, openClaw, config)
+    || normalizeProviderBaseUrl(String(fallbackRaw?.base_url || ''))
+  const reasoningEffort = normalizeReasoningEffort(config.agent?.reasoning_effort)
+
+  return {
+    primary: {
+      provider: primaryProvider,
+      provider_label: resolveProviderDisplayLabel(primaryProvider, primaryBaseUrl, config, auth),
+      model: primaryModel,
+      base_url: primaryBaseUrl,
+    },
+    fallback: {
+      provider: fallbackProvider,
+      provider_label: resolveProviderDisplayLabel(fallbackProvider, fallbackBaseUrl, config, auth),
+      model: fallbackModel,
+      base_url: fallbackBaseUrl,
+    },
+    reasoning_effort: reasoningEffort,
   }
 }
 
@@ -326,17 +550,32 @@ function findCredentialPoolKeyByModel(
   baseUrl: string,
 ): string | null {
   const normalizedName = name.trim()
-  const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, '')
+  const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
 
   for (const [poolKey, entries] of Object.entries(pool)) {
     const entry = Array.isArray(entries) ? (entries.find(item => item.last_status !== 'exhausted') || entries[0]) : null
     if (!entry) continue
 
     const entryLabel = String(entry.label || '').trim()
-    const entryBaseUrl = String(entry.base_url || '').trim().replace(/\/+$/, '')
-    if ((normalizedName && entryLabel === normalizedName) || (normalizedBaseUrl && entryBaseUrl === normalizedBaseUrl)) {
+    if (normalizedName && entryLabel === normalizedName) {
       return poolKey
     }
+  }
+
+  if (!normalizedBaseUrl) {
+    return null
+  }
+
+  const baseUrlMatches = Object.entries(pool)
+    .filter(([, entries]) => {
+      const entry = Array.isArray(entries) ? (entries.find(item => item.last_status !== 'exhausted') || entries[0]) : null
+      if (!entry) return false
+      return normalizeProviderBaseUrl(String(entry.base_url || '')) === normalizedBaseUrl
+    })
+    .map(([poolKey]) => poolKey)
+
+  if (baseUrlMatches.length === 1) {
+    return baseUrlMatches[0]
   }
 
   return null
@@ -382,6 +621,7 @@ async function importOpenClawProviders(
 
     if (!existingCustom) {
       config.custom_providers.push({
+        provider_key: poolKey,
         name: importedName,
         base_url: provider.base_url,
         api_key: provider.token,
@@ -405,19 +645,62 @@ async function resolveProviderBaseUrl(
   providerKey: string,
   auth: AuthJson | null,
   openClaw: OpenClawConfig | null,
+  config?: Record<string, any>,
 ): Promise<string> {
   if (!providerKey) return ''
 
   if (providerKey.startsWith('openclaw:')) {
     const providerId = providerKey.slice('openclaw:'.length)
-    return String(openClaw?.models?.providers?.[providerId]?.baseUrl || '').trim().replace(/\/+$/, '')
+    return normalizeProviderBaseUrl(String(openClaw?.models?.providers?.[providerId]?.baseUrl || ''))
   }
 
-  const authBaseUrl = String(auth?.credential_pool?.[providerKey]?.[0]?.base_url || '').trim().replace(/\/+$/, '')
+  const configuredProvider = config ? findConfiguredCustomProvider(providerKey, '', config) : null
+  if (configuredProvider?.base_url) {
+    return configuredProvider.base_url
+  }
+
+  const authBaseUrl = normalizeProviderBaseUrl(String(auth?.credential_pool?.[providerKey]?.[0]?.base_url || ''))
   if (authBaseUrl) return authBaseUrl
 
   const preset = PROVIDER_PRESETS.find(p => p.value === providerKey)
-  return String(preset?.base_url || '').trim().replace(/\/+$/, '')
+  return normalizeProviderBaseUrl(String(preset?.base_url || ''))
+}
+
+function syncProviderRoutingTargets(
+  config: Record<string, any>,
+  providerKey: string,
+  baseUrl: string,
+  model?: string,
+) {
+  const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
+  const normalizedModel = String(model || '').trim()
+
+  if (String(config.model?.provider || '').trim() === providerKey) {
+    if (typeof config.model !== 'object' || config.model === null) {
+      config.model = {}
+    }
+    if (normalizedModel) {
+      config.model.default = normalizedModel
+    }
+    if (normalizedBaseUrl) {
+      config.model.base_url = normalizedBaseUrl
+    }
+  }
+
+  if (!Array.isArray(config.fallback_providers)) {
+    return
+  }
+
+  for (const entry of config.fallback_providers as any[]) {
+    if (!entry || typeof entry !== 'object') continue
+    if (String(entry.provider || '').trim() !== providerKey) continue
+    if (normalizedModel) {
+      entry.model = normalizedModel
+    }
+    if (normalizedBaseUrl) {
+      entry.base_url = normalizedBaseUrl
+    }
+  }
 }
 
 // --- Hardcoded model catalogs (single source: src/shared/providers.ts) ---
@@ -856,21 +1139,20 @@ fsRoutes.get('/api/available-models', async (ctx) => {
 
     // Collect unique endpoints from credential pool
     const endpoints: Array<{ key: string; label: string; base_url: string; token: string }> = []
-    const seenUrls = new Set<string>()
 
     for (const [providerKey, entries] of Object.entries(pool)) {
       if (hiddenProviderKeys.has(providerKey)) continue
       if (!Array.isArray(entries) || entries.length === 0) continue
       const entry = entries.find(e => e.last_status !== 'exhausted') || entries[0]
       if (!entry?.base_url || !entry?.access_token) continue
-      const baseUrl = entry.base_url.replace(/\/+$/, '')
-      if (seenUrls.has(baseUrl)) continue
-      seenUrls.add(baseUrl)
+      const configuredProvider = findConfiguredCustomProvider(providerKey, String(entry.base_url || ''), config)
+      const baseUrl = configuredProvider?.base_url || normalizeProviderBaseUrl(entry.base_url)
+      const token = configuredProvider?.api_key || entry.access_token
       endpoints.push({
         key: providerKey,
-        label: entry.label || providerKey.replace(/^custom:/, '') || baseUrl,
+        label: resolveProviderDisplayLabel(providerKey, baseUrl, config, auth),
         base_url: baseUrl,
-        token: entry.access_token,
+        token,
       })
     }
 
@@ -911,16 +1193,19 @@ fsRoutes.get('/api/available-models', async (ctx) => {
         if (!entry || typeof entry !== 'object') continue
 
         const label = String(entry.name || '').trim()
-        const base_url = String(entry.base_url || '').trim().replace(/\/+$/, '')
+        const base_url = normalizeProviderBaseUrl(String(entry.base_url || ''))
         const model = String(entry.model || '').trim()
         if (!label || !base_url || !model) continue
 
-        const poolKey = findCredentialPoolKeyByModel(pool, label, base_url) || normalizeCustomProviderKey(label)
+        const providerKey = String(entry.provider_key || '').trim()
+        const poolKey = providerKey
+          || findCredentialPoolKeyByModel(pool, label, base_url)
+          || normalizeCustomProviderKey(label)
         if (hiddenProviderKeys.has(poolKey) || existingProviders.has(poolKey)) continue
 
         groups.push({
           provider: poolKey,
-          label,
+          label: resolveProviderDisplayLabel(poolKey, base_url, config, auth),
           base_url,
           models: [model],
         })
@@ -959,30 +1244,7 @@ fsRoutes.get('/api/config/model-routing', async (ctx) => {
     const config = await readConfigYaml()
     const auth = await loadAuthJson()
     const openClaw = await loadOpenClawConfig()
-
-    const primaryProvider = String(config.model?.provider || '').trim()
-    const primaryModel = String(config.model?.default || '').trim()
-    const primaryBaseUrl = String(config.model?.base_url || '').trim()
-      || await resolveProviderBaseUrl(primaryProvider, auth, openClaw)
-
-    const fallbackRaw = Array.isArray(config.fallback_providers) ? config.fallback_providers[0] : null
-    const fallbackProvider = String(fallbackRaw?.provider || '').trim()
-    const fallbackModel = String(fallbackRaw?.model || '').trim()
-    const fallbackBaseUrl = String(fallbackRaw?.base_url || '').trim()
-      || await resolveProviderBaseUrl(fallbackProvider, auth, openClaw)
-
-    ctx.body = {
-      primary: {
-        provider: primaryProvider,
-        model: primaryModel,
-        base_url: primaryBaseUrl,
-      },
-      fallback: {
-        provider: fallbackProvider,
-        model: fallbackModel,
-        base_url: fallbackBaseUrl,
-      },
-    }
+    ctx.body = await buildModelRoutingResponse(config, auth, openClaw)
   } catch (err: any) {
     ctx.status = 500
     ctx.body = { error: err.message }
@@ -991,14 +1253,25 @@ fsRoutes.get('/api/config/model-routing', async (ctx) => {
 
 // PUT /api/config/model-routing
 fsRoutes.put('/api/config/model-routing', async (ctx) => {
-  const { primary, fallback } = ctx.request.body as {
+  const requestBody = (ctx.request.body || {}) as {
     primary?: ModelRoutingEntry
     fallback?: ModelRoutingEntry
+    reasoning_effort?: string
   }
+  const { primary, fallback } = requestBody
 
   if (!primary?.provider || !primary?.model) {
     ctx.status = 400
     ctx.body = { error: 'Missing primary provider or model' }
+    return
+  }
+
+  const reasoningEffortProvided = Object.prototype.hasOwnProperty.call(requestBody, 'reasoning_effort')
+  const normalizedReasoningEffort = normalizeReasoningEffort(requestBody.reasoning_effort)
+
+  if (reasoningEffortProvided && requestBody.reasoning_effort && !normalizedReasoningEffort) {
+    ctx.status = 400
+    ctx.body = { error: 'Invalid reasoning_effort' }
     return
   }
 
@@ -1013,8 +1286,9 @@ fsRoutes.put('/api/config/model-routing', async (ctx) => {
 
     config.model.provider = primary.provider
     config.model.default = primary.model
-    config.model.base_url = primary.base_url
-      || await resolveProviderBaseUrl(primary.provider, auth, openClaw)
+    config.model.base_url = normalizeProviderBaseUrl(
+      primary.base_url || await resolveProviderBaseUrl(primary.provider, auth, openClaw, config),
+    )
 
     const extraFallbacks = Array.isArray(config.fallback_providers)
       ? (config.fallback_providers as any[]).slice(1)
@@ -1027,9 +1301,9 @@ fsRoutes.put('/api/config/model-routing', async (ctx) => {
       } as Record<string, any>
 
       const fallbackBaseUrl = fallback.base_url
-        || await resolveProviderBaseUrl(fallback.provider, auth, openClaw)
+        || await resolveProviderBaseUrl(fallback.provider, auth, openClaw, config)
       if (fallbackBaseUrl) {
-        nextFallback.base_url = fallbackBaseUrl
+        nextFallback.base_url = normalizeProviderBaseUrl(fallbackBaseUrl)
       }
 
       config.fallback_providers = [nextFallback, ...extraFallbacks]
@@ -1037,8 +1311,20 @@ fsRoutes.put('/api/config/model-routing', async (ctx) => {
       config.fallback_providers = extraFallbacks
     }
 
+    if (reasoningEffortProvided) {
+      if (typeof config.agent !== 'object' || config.agent === null) {
+        config.agent = {}
+      }
+
+      if (normalizedReasoningEffort) {
+        config.agent.reasoning_effort = normalizedReasoningEffort
+      } else if (typeof config.agent === 'object' && config.agent !== null) {
+        delete config.agent.reasoning_effort
+      }
+    }
+
     await writeConfigYaml(config)
-    ctx.body = { success: true }
+    ctx.body = await buildModelRoutingResponse(config, auth, openClaw)
   } catch (err: any) {
     ctx.status = 500
     ctx.body = { error: err.message }
@@ -1084,6 +1370,7 @@ fsRoutes.put('/api/config/model', async (ctx) => {
   try {
     const config = await readConfigYaml()
     const auth = await loadAuthJson() || { credential_pool: {} }
+    const openClaw = await loadOpenClawConfig()
 
     if (typeof config.model !== 'object' || config.model === null) {
       config.model = {}
@@ -1094,10 +1381,9 @@ fsRoutes.put('/api/config/model', async (ctx) => {
     }
 
     if (reqProvider?.startsWith('openclaw:')) {
-      const openClaw = await loadOpenClawConfig()
       const providerId = reqProvider.slice('openclaw:'.length)
       const provider = openClaw?.models?.providers?.[providerId]
-      const baseUrl = String(provider?.baseUrl || '').trim().replace(/\/+$/, '')
+      const baseUrl = normalizeProviderBaseUrl(String(provider?.baseUrl || ''))
       const apiKey = String(provider?.apiKey || '').trim()
       const providerName = `OpenClaw ${providerId}`
 
@@ -1112,15 +1398,17 @@ fsRoutes.put('/api/config/model', async (ctx) => {
       }
 
       const existingCustom = config.custom_providers.find((entry: any) =>
-        entry && typeof entry === 'object' && String(entry.name || '').trim() === providerName,
+        matchesConfiguredProviderEntry(entry, reqProvider, providerName),
       )
 
       if (existingCustom) {
+        existingCustom.provider_key = reqProvider
         existingCustom.base_url = baseUrl
         existingCustom.api_key = apiKey
         existingCustom.model = defaultModel
       } else {
         config.custom_providers.push({
+          provider_key: reqProvider,
           name: providerName,
           base_url: baseUrl,
           api_key: apiKey,
@@ -1141,10 +1429,16 @@ fsRoutes.put('/api/config/model', async (ctx) => {
     config.model.default = defaultModel
     if (reqProvider) {
       config.model.provider = reqProvider
+      config.model.base_url = await resolveProviderBaseUrl(reqProvider, auth, openClaw, config)
     }
 
     await writeConfigYaml(config)
-    ctx.body = { success: true }
+    ctx.body = {
+      success: true,
+      default: String(config.model?.default || '').trim(),
+      provider: String(config.model?.provider || '').trim(),
+      base_url: normalizeProviderBaseUrl(String(config.model?.base_url || '')),
+    }
   } catch (err: any) {
     ctx.status = 500
     ctx.body = { error: err.message }
@@ -1203,21 +1497,17 @@ fsRoutes.post('/api/config/providers', async (ctx) => {
     }
 
     const normalizedName = name.trim()
-    const normalizedBaseUrl = base_url.trim().replace(/\/+$/, '')
+    const normalizedBaseUrl = normalizeProviderBaseUrl(base_url)
     const normalizedApiKey = api_key.trim()
     const normalizedModel = model.trim()
     const poolKey = providerKey || normalizeCustomProviderKey(normalizedName)
 
     const existingCustomIndex = config.custom_providers.findIndex((entry: any) =>
-      entry
-      && typeof entry === 'object'
-      && (
-        String(entry.name || '').trim() === normalizedName
-        || String(entry.base_url || '').trim().replace(/\/+$/, '') === normalizedBaseUrl
-      ),
+      matchesConfiguredProviderEntry(entry, poolKey, normalizedName),
     )
 
     const nextCustomProvider = {
+      provider_key: poolKey,
       name: normalizedName,
       base_url: normalizedBaseUrl,
       api_key: normalizedApiKey,
@@ -1240,6 +1530,8 @@ fsRoutes.post('/api/config/providers', async (ctx) => {
       access_token: normalizedApiKey,
       last_status: null,
     }]
+
+    syncProviderRoutingTargets(config, poolKey, normalizedBaseUrl, normalizedModel)
 
     await saveAuthJson(auth)
     await writeConfigYaml(config)
@@ -1271,6 +1563,13 @@ fsRoutes.put('/api/config/providers/:poolKey', async (ctx) => {
     const config = await readConfigYaml()
     const auth = await loadAuthJson() || { credential_pool: {} }
     if (!auth.credential_pool) auth.credential_pool = {}
+    const normalizedBaseUrl = normalizeProviderBaseUrl(base_url)
+    const normalizedApiKey = api_key.trim()
+    const normalizedModel = model.trim()
+    const normalizedName = name?.trim()
+    const previousProviderName = poolKey.startsWith('openclaw:')
+      ? `OpenClaw ${poolKey.slice('openclaw:'.length)}`
+      : String(auth.credential_pool?.[poolKey]?.[0]?.label || '').trim()
 
     if (poolKey.startsWith('openclaw:')) {
       const openClaw = await loadOpenClawConfig()
@@ -1283,21 +1582,21 @@ fsRoutes.put('/api/config/providers/:poolKey', async (ctx) => {
         return
       }
 
-      provider.baseUrl = base_url
-      provider.apiKey = api_key
+      provider.baseUrl = normalizedBaseUrl
+      provider.apiKey = normalizedApiKey
       if (!Array.isArray(provider.models)) {
         provider.models = []
       }
-      if (!provider.models.some(entry => String(entry?.id || '').trim() === model)) {
-        provider.models.push({ id: model, name: model })
+      if (!provider.models.some(entry => String(entry?.id || '').trim() === normalizedModel)) {
+        provider.models.push({ id: normalizedModel, name: normalizedModel })
       }
       await saveOpenClawConfig(openClaw)
 
       auth.credential_pool[poolKey] = [{
         id: `${poolKey}-${Date.now()}`,
-        label: (name || `OpenClaw ${providerId}`).trim(),
-        base_url,
-        access_token: api_key,
+        label: normalizedName || `OpenClaw ${providerId}`,
+        base_url: normalizedBaseUrl,
+        access_token: normalizedApiKey,
         last_status: null,
       }]
     } else {
@@ -1309,41 +1608,30 @@ fsRoutes.put('/api/config/providers/:poolKey', async (ctx) => {
       }
 
       for (const entry of entries) {
-        entry.base_url = base_url
-        entry.access_token = api_key
-        if (name?.trim()) {
-          entry.label = name.trim()
+        entry.base_url = normalizedBaseUrl
+        entry.access_token = normalizedApiKey
+        if (normalizedName) {
+          entry.label = normalizedName
         }
       }
     }
     await saveAuthJson(auth)
 
     if (Array.isArray(config.custom_providers)) {
-      const providerName = poolKey.startsWith('openclaw:')
-        ? `OpenClaw ${poolKey.slice('openclaw:'.length)}`
-        : (auth.credential_pool?.[poolKey]?.[0]?.label || '')
-
       for (const entry of config.custom_providers as any[]) {
-        if (!entry || typeof entry !== 'object') continue
-        const sameName = providerName && String(entry.name || '').trim() === providerName
-        const sameBaseUrl = String(entry.base_url || '').trim().replace(/\/+$/, '') === base_url.replace(/\/+$/, '')
-        if (sameName || sameBaseUrl) {
-          if (name?.trim()) {
-            entry.name = name.trim()
+        if (matchesConfiguredProviderEntry(entry, poolKey, previousProviderName)) {
+          entry.provider_key = poolKey
+          if (normalizedName) {
+            entry.name = normalizedName
           }
-          entry.base_url = base_url
-          entry.api_key = api_key
-          entry.model = model
+          entry.base_url = normalizedBaseUrl
+          entry.api_key = normalizedApiKey
+          entry.model = normalizedModel
         }
       }
     }
 
-    if (String(config.model?.provider || '').trim() === poolKey) {
-      if (typeof config.model !== 'object' || config.model === null) {
-        config.model = {}
-      }
-      config.model.default = model
-    }
+    syncProviderRoutingTargets(config, poolKey, normalizedBaseUrl, normalizedModel)
 
     await writeConfigYaml(config)
     ctx.body = { success: true }
@@ -1415,7 +1703,10 @@ fsRoutes.delete('/api/config/providers/:poolKey', async (ctx) => {
       if (Array.isArray(config.custom_providers)) {
         const providerName = `OpenClaw / ${sourceId}`
         config.custom_providers = (config.custom_providers as any[]).filter(
-          (entry: any) => String(entry?.name || '').trim() !== providerName,
+          (entry: any) => (
+            !matchesConfiguredProviderEntry(entry, hiddenSourceKey, providerName)
+            && !matchesConfiguredProviderEntry(entry, importedPoolKey, providerName)
+          ),
         )
       }
 
@@ -1448,19 +1739,18 @@ fsRoutes.delete('/api/config/providers/:poolKey', async (ctx) => {
     const currentProvider = config.model?.provider
     const isCurrent = currentProvider === poolKey
 
-    // Save base_url before deleting
-    const deletedBaseUrl = auth.credential_pool[poolKey]?.[0]?.base_url
+    // Save details before deleting
+    const deletedProviderName = String(auth.credential_pool[poolKey]?.[0]?.label || '').trim()
 
     // 1. Delete from auth.json
     delete auth.credential_pool[poolKey]
     await saveAuthJson(auth)
 
     // 2. Remove matching entry from config.yaml custom_providers
-    if (deletedBaseUrl && Array.isArray(config.custom_providers)) {
+    if (Array.isArray(config.custom_providers)) {
       config.custom_providers = (config.custom_providers as any[]).filter(
-        (entry: any) => entry.base_url !== deletedBaseUrl,
+        (entry: any) => !matchesConfiguredProviderEntry(entry, poolKey, deletedProviderName),
       )
-      await writeConfigYaml(config)
     }
 
     // 3. If was the current provider, switch to first remaining
@@ -1472,14 +1762,18 @@ fsRoutes.delete('/api/config/providers/:poolKey', async (ctx) => {
         const catalogModels = PROVIDER_MODEL_CATALOG[fallback] || []
         const fallbackModel = catalogModels[0] || fallbackEntry?.label || fallback
 
-        const config2 = await readConfigYaml()
-        if (typeof config2.model !== 'object' || config2.model === null) {
-          config2.model = {}
+        if (typeof config.model !== 'object' || config.model === null) {
+          config.model = {}
         }
-        config2.model.default = fallbackModel
-        config2.model.provider = fallback
-        await writeConfigYaml(config2)
+        config.model.default = fallbackModel
+        config.model.provider = fallback
+        config.model.base_url = normalizeProviderBaseUrl(String(fallbackEntry?.base_url || ''))
+        await writeConfigYaml(config)
+      } else {
+        await writeConfigYaml(config)
       }
+    } else {
+      await writeConfigYaml(config)
     }
 
     ctx.body = { success: true }
