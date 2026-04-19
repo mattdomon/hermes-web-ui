@@ -1,61 +1,323 @@
 <script setup lang="ts">
-import { ref, onUnmounted } from 'vue'
-import { NSwitch, NInput, NButton, useMessage } from 'naive-ui'
+import { computed, ref, onUnmounted, watch } from 'vue'
+import { NSwitch, NInput, NButton, NSpin, NTag, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
-import { useSettingsStore } from '@/stores/settings'
-import { saveCredentials as saveCredsApi, fetchWeixinQrCode, pollWeixinQrStatus, saveWeixinCredentials } from '@/api/config'
+import {
+  fetchAgentPlatformConfigs,
+  fetchAgentWeixinQrCode,
+  pollAgentWeixinQrStatus,
+  saveAgentPlatformConfig,
+  type AgentPlatformConfig,
+} from '@/api/agents'
 import PlatformCard from './PlatformCard.vue'
 import SettingRow from './SettingRow.vue'
 
-const settingsStore = useSettingsStore()
+const props = defineProps<{
+  agentId?: string
+  platformConfigs?: Record<string, AgentPlatformConfig>
+}>()
+const emit = defineEmits<{
+  (e: 'platform-configs-updated', value: Record<string, AgentPlatformConfig>): void
+}>()
+
 const message = useMessage()
 const { t } = useI18n()
 
-async function saveChannel(platform: string, values: Record<string, any>) {
+const savingCreds = ref(false)
+const savingChannels = ref(false)
+const wxQrId = ref('')
+const wxQrStatus = ref<'idle' | 'loading' | 'waiting' | 'scaned' | 'confirmed' | 'error' | 'expired'>('idle')
+const localPlatformConfigs = ref<Record<string, AgentPlatformConfig>>({})
+let wxPollTimer: ReturnType<typeof setTimeout> | null = null
+
+interface WeixinAccountEntry {
+  account_id?: string
+  token?: string
+  base_url?: string
+  cdn_base_url?: string
+}
+
+function clonePlatformConfigs(configs?: Record<string, AgentPlatformConfig>) {
+  return JSON.parse(JSON.stringify(configs || {})) as Record<string, AgentPlatformConfig>
+}
+
+function normalizeWeixinAccountEntry(value: unknown): WeixinAccountEntry | null {
+  if (!value || typeof value !== 'object') return null
+  const entry = value as Record<string, unknown>
+  const account_id = String(entry.account_id || '').trim()
+  const token = String(entry.token || '').trim()
+  const base_url = String(entry.base_url || '').trim().replace(/\/+$/, '')
+  const cdn_base_url = String(entry.cdn_base_url || '').trim().replace(/\/+$/, '')
+  if (!account_id && !token) return null
+
+  const normalized: WeixinAccountEntry = {}
+  if (account_id) normalized.account_id = account_id
+  if (token) normalized.token = token
+  if (base_url) normalized.base_url = base_url
+  if (cdn_base_url) normalized.cdn_base_url = cdn_base_url
+  return normalized
+}
+
+function mergeWeixinAccountEntries(...groups: unknown[]): WeixinAccountEntry[] {
+  const merged = new Map<string, WeixinAccountEntry>()
+  const anonymous: WeixinAccountEntry[] = []
+
+  for (const group of groups) {
+    const entries = Array.isArray(group) ? group : [group]
+    for (const rawEntry of entries) {
+      const entry = normalizeWeixinAccountEntry(rawEntry)
+      if (!entry) continue
+
+      const key = entry.account_id || (entry.token ? `token:${entry.token}` : '')
+      if (!key) {
+        anonymous.push(entry)
+        continue
+      }
+
+      const existing = merged.get(key) || {}
+      merged.set(key, {
+        account_id: existing.account_id || entry.account_id,
+        token: existing.token || entry.token,
+        base_url: existing.base_url || entry.base_url,
+        cdn_base_url: existing.cdn_base_url || entry.cdn_base_url,
+      })
+    }
+  }
+
+  return [...merged.values(), ...anonymous]
+}
+
+function getWeixinAccountsFromCredentials(credentials: Record<string, any> | undefined): WeixinAccountEntry[] {
+  const current = credentials && typeof credentials === 'object' ? credentials : {}
+  const extra = current.extra && typeof current.extra === 'object'
+    ? current.extra as Record<string, any>
+    : {}
+
+  return mergeWeixinAccountEntries(
+    {
+      account_id: extra.account_id,
+      token: current.token || extra.token,
+      base_url: extra.base_url,
+      cdn_base_url: extra.cdn_base_url,
+    },
+    Array.isArray(extra.accounts) ? extra.accounts : [],
+  )
+}
+
+function normalizeWeixinCredentials(credentials: Record<string, any> | undefined): Record<string, any> {
+  const current = credentials && typeof credentials === 'object'
+    ? JSON.parse(JSON.stringify(credentials))
+    : {}
+  const extra = current.extra && typeof current.extra === 'object'
+    ? { ...current.extra }
+    : {}
+  const accountEntries = getWeixinAccountsFromCredentials(current)
+  const preferredPrimaryId = String(extra.account_id || '').trim()
+  const primaryEntry = preferredPrimaryId
+    ? accountEntries.find(entry => entry.account_id === preferredPrimaryId) || accountEntries[0]
+    : accountEntries[0]
+
+  if (primaryEntry?.token) current.token = primaryEntry.token
+  else delete current.token
+
+  if (primaryEntry?.account_id) extra.account_id = primaryEntry.account_id
+  else delete extra.account_id
+
+  if (primaryEntry?.base_url) extra.base_url = primaryEntry.base_url
+  else delete extra.base_url
+
+  if (primaryEntry?.cdn_base_url) extra.cdn_base_url = primaryEntry.cdn_base_url
+  else delete extra.cdn_base_url
+
+  if (accountEntries.length > 0) extra.accounts = accountEntries
+  else delete extra.accounts
+
+  current.extra = extra
+  return current
+}
+
+function mergeCredentials(current: Record<string, any>, patch: Record<string, any>) {
+  const next = {
+    ...current,
+    ...patch,
+  }
+
+  if ((current.extra && typeof current.extra === 'object') || (patch.extra && typeof patch.extra === 'object')) {
+    next.extra = {
+      ...(current.extra && typeof current.extra === 'object' ? current.extra : {}),
+      ...(patch.extra && typeof patch.extra === 'object' ? patch.extra : {}),
+    }
+  }
+
+  return next
+}
+
+watch(() => props.platformConfigs, (configs) => {
+  localPlatformConfigs.value = clonePlatformConfigs(configs)
+}, { immediate: true, deep: true })
+
+function getPlatformState(platform: string) {
+  const current = localPlatformConfigs.value[platform] || {}
+  const credentials = current.credentials || {}
+  const normalizedCredentials = platform === 'weixin'
+    ? normalizeWeixinCredentials(credentials)
+    : credentials
+  return {
+    credentials: normalizedCredentials,
+    settings: current.settings || {},
+  }
+}
+
+async function refreshPlatformConfigs(showSuccess = false) {
+  if (!props.agentId) return
   try {
-    await settingsStore.saveSection(platform, values)
+    const latest = clonePlatformConfigs(await fetchAgentPlatformConfigs(props.agentId))
+    localPlatformConfigs.value = latest
+    emit('platform-configs-updated', latest)
+    if (showSuccess) {
+      message.success(t('settings.saved'))
+    }
+  } catch {
+    if (showSuccess) {
+      message.error(t('settings.saveFailed'))
+    }
+  }
+}
+
+async function savePlatform(platform: string, patch: { credentials?: Record<string, any>; settings?: Record<string, any> }) {
+  if (!props.agentId) return
+  const current = getPlatformState(platform)
+  const previousConfigs = clonePlatformConfigs(localPlatformConfigs.value)
+  const nextCredentials = patch.credentials
+    ? (platform === 'weixin' ? patch.credentials : mergeCredentials(current.credentials, patch.credentials))
+    : current.credentials
+  const nextConfigs = {
+    ...previousConfigs,
+    [platform]: {
+      credentials: platform === 'weixin'
+        ? normalizeWeixinCredentials(nextCredentials)
+        : nextCredentials,
+      settings: patch.settings ? { ...current.settings, ...patch.settings } : current.settings,
+    },
+  }
+
+  localPlatformConfigs.value = nextConfigs
+
+  try {
+    const response = await saveAgentPlatformConfig(props.agentId, platform, nextConfigs[platform])
+    const savedConfigs = clonePlatformConfigs(response.platform_configs)
+    localPlatformConfigs.value = savedConfigs
+    emit('platform-configs-updated', savedConfigs)
     message.success(t('settings.saved'))
-  } catch (err: any) {
+  } catch {
+    localPlatformConfigs.value = previousConfigs
     message.error(t('settings.saveFailed'))
   }
 }
 
-// Save credentials to .env (matching hermes gateway setup behavior)
-const savingCreds = ref(false)
+async function saveChannel(platform: string, values: Record<string, any>) {
+  savingChannels.value = true
+  try {
+    await savePlatform(platform, { settings: values })
+  } finally {
+    savingChannels.value = false
+  }
+}
 
 async function saveCredentials(platform: string, values: Record<string, any>) {
   savingCreds.value = true
   try {
-    await saveCredsApi(platform, values)
-    await settingsStore.fetchSettings()
-    message.success(t('settings.saved'))
-  } catch (err: any) {
-    message.error(t('settings.saveFailed'))
+    await savePlatform(platform, { credentials: values })
   } finally {
     savingCreds.value = false
   }
 }
 
 function getCreds(key: string) {
-  return (settingsStore.platforms[key] || {}) as Record<string, any>
+  return getPlatformState(key).credentials
 }
 
-// Weixin QR code login state
-const wxQrUrl = ref('')
-const wxQrId = ref('')
-const wxQrStatus = ref<'idle' | 'loading' | 'waiting' | 'scaned' | 'confirmed' | 'error' | 'expired'>('idle')
-let wxPollTimer: ReturnType<typeof setTimeout> | null = null
+function getSettings(key: string) {
+  return getPlatformState(key).settings
+}
+
+const weixinAccounts = computed(() => getWeixinAccountsFromCredentials(getCreds('weixin')))
+const primaryWeixinAccountId = computed(() => String(getCreds('weixin').extra?.account_id || weixinAccounts.value[0]?.account_id || '').trim())
+
+function buildWeixinCredentialsState(
+  accountEntries: WeixinAccountEntry[],
+  primaryAccountId?: string,
+  fallback?: Record<string, any>,
+) {
+  const fallbackCredentials = fallback && typeof fallback === 'object' ? fallback : getCreds('weixin')
+  const fallbackExtra = fallbackCredentials.extra && typeof fallbackCredentials.extra === 'object'
+    ? fallbackCredentials.extra as Record<string, any>
+    : {}
+  const normalizedAccounts = mergeWeixinAccountEntries(accountEntries)
+  const nextPrimary = String(primaryAccountId || '').trim()
+    ? normalizedAccounts.find(entry => entry.account_id === String(primaryAccountId || '').trim()) || normalizedAccounts[0]
+    : normalizedAccounts[0]
+
+  return normalizeWeixinCredentials({
+    ...fallbackCredentials,
+    token: nextPrimary?.token || '',
+    extra: {
+      ...fallbackExtra,
+      account_id: nextPrimary?.account_id || '',
+      base_url: nextPrimary?.base_url || '',
+      cdn_base_url: nextPrimary?.cdn_base_url || '',
+      accounts: normalizedAccounts,
+    },
+  })
+}
+
+async function setPrimaryWeixinAccount(accountId: string) {
+  const nextCredentials = buildWeixinCredentialsState(weixinAccounts.value, accountId)
+  await saveCredentials('weixin', nextCredentials)
+}
+
+async function removeWeixinAccount(accountId: string) {
+  const remaining = weixinAccounts.value.filter(entry => entry.account_id !== accountId)
+  const nextPrimaryAccountId = primaryWeixinAccountId.value === accountId
+    ? String(remaining[0]?.account_id || '')
+    : primaryWeixinAccountId.value
+  const nextCredentials = buildWeixinCredentialsState(remaining, nextPrimaryAccountId)
+  await saveCredentials('weixin', nextCredentials)
+}
+
+async function saveWeixinPrimaryCredentials(patch: Partial<WeixinAccountEntry>) {
+  const currentCredentials = getCreds('weixin')
+  const currentPrimaryId = primaryWeixinAccountId.value
+  const currentPrimary = normalizeWeixinAccountEntry({
+    account_id: currentPrimaryId || currentCredentials.extra?.account_id,
+    token: currentCredentials.token,
+    base_url: currentCredentials.extra?.base_url,
+    cdn_base_url: currentCredentials.extra?.cdn_base_url,
+  }) || {}
+
+  const nextPrimary = normalizeWeixinAccountEntry({
+    ...currentPrimary,
+    ...patch,
+  }) || {}
+  const remainingAccounts = weixinAccounts.value.filter(entry => entry.account_id !== currentPrimaryId)
+  const nextAccounts = mergeWeixinAccountEntries([nextPrimary], remainingAccounts)
+  const nextCredentials = buildWeixinCredentialsState(
+    nextAccounts,
+    String(nextPrimary.account_id || nextAccounts[0]?.account_id || ''),
+    currentCredentials,
+  )
+  await saveCredentials('weixin', nextCredentials)
+}
 
 async function startWeixinQrLogin() {
+  if (!props.agentId) return
   wxQrStatus.value = 'loading'
-  wxQrUrl.value = ''
   wxQrId.value = ''
   stopWeixinPoll()
 
   try {
-    const data = await fetchWeixinQrCode()
+    const data = await fetchAgentWeixinQrCode(props.agentId)
     wxQrId.value = data.qrcode
-    wxQrUrl.value = data.qrcode_url
     window.open(data.qrcode_url, '_blank')
     wxQrStatus.value = 'waiting'
     pollWeixinStatus()
@@ -66,10 +328,10 @@ async function startWeixinQrLogin() {
 }
 
 function pollWeixinStatus() {
-  if (!wxQrId.value) return
+  if (!props.agentId || !wxQrId.value) return
   wxPollTimer = setTimeout(async () => {
     try {
-      const data = await pollWeixinQrStatus(wxQrId.value)
+      const data = await pollAgentWeixinQrStatus(props.agentId!, wxQrId.value)
       if (data.status === 'wait') {
         pollWeixinStatus()
       } else if (data.status === 'scaned') {
@@ -79,17 +341,9 @@ function pollWeixinStatus() {
         wxQrStatus.value = 'expired'
       } else if (data.status === 'confirmed') {
         wxQrStatus.value = 'confirmed'
-        // Save credentials to .env
-        await saveWeixinCredentials({
-          account_id: data.account_id!,
-          token: data.token!,
-          base_url: data.base_url,
-        })
-        await settingsStore.fetchSettings()
-        message.success(t('settings.saved'))
+        await refreshPlatformConfigs(true)
       }
     } catch {
-      // Retry poll on network error
       pollWeixinStatus()
     }
   }, 3000)
@@ -107,51 +361,14 @@ onUnmounted(() => {
 })
 
 const platforms = [
-  {
-    key: 'telegram',
-    name: 'Telegram',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.479.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg>',
-  },
-  {
-    key: 'discord',
-    name: 'Discord',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189z"/></svg>',
-  },
-  {
-    key: 'slack',
-    name: 'Slack',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zm1.271 0a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zm0 1.271a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zm10.122 0a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V5.042zm-1.27 0a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zM15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zm0-1.27a2.527 2.527 0 0 1 2.523-2.52h6.313A2.528 2.528 0 0 1 24 18.956a2.528 2.528 0 0 1-2.522 2.523h-6.313z"/></svg>',
-  },
-  {
-    key: 'whatsapp',
-    name: 'WhatsApp',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/></svg>',
-  },
-  {
-    key: 'matrix',
-    name: 'Matrix',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M.632.55v22.9H2.28V24H0V0h2.28v.55zm7.043 7.26v1.157h.033c.309-.443.683-.784 1.117-1.024.433-.245.936-.365 1.5-.365.54 0 1.033.107 1.48.324.448.217.786.619 1.017 1.205.24-.376.558-.702.956-.98.398-.277.872-.414 1.424-.414.41 0 .784.065 1.122.194.34.13.629.325.87.588.241.263.428.59.56.984.132.393.198.85.198 1.368v5.89h-2.49v-4.893c0-.268-.016-.525-.048-.77a1.627 1.627 0 00-.2-.63 1.028 1.028 0 00-.392-.426 1.294 1.294 0 00-.616-.134c-.277 0-.508.05-.693.15a1.043 1.043 0 00-.43.41 1.768 1.768 0 00-.214.616 4.15 4.15 0 00-.06.74v4.937H9.29v-4.937c0-.25-.01-.498-.032-.742a1.84 1.84 0 00-.166-.638.998.998 0 00-.363-.448 1.206 1.206 0 00-.624-.154c-.26 0-.483.048-.67.144a1.055 1.055 0 00-.436.402 1.744 1.744 0 00-.227.616 4.108 4.108 0 00-.063.74v4.937H5.21V7.81zm15.693 15.64V.55H21.72V0H24v24h-2.28v-.55z"/></svg>',
-  },
-  {
-    key: 'feishu',
-    name: 'Feishu',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6.59 3.41a2.25 2.25 0 0 1 3.182 0L13.5 7.14l-3.182 3.182L6.59 7.59a2.25 2.25 0 0 1 0-3.182zm5.303 5.303L15.075 5.53a2.25 2.25 0 0 1 3.182 3.182L15.075 11.894 11.893 8.713zM3.41 6.59a2.25 2.25 0 0 1 3.182 0l3.182 3.182-3.182 3.182a2.25 2.25 0 0 1-3.182-3.182L3.41 6.59zm5.303 5.303L11.894 15.075a2.25 2.25 0 0 1-3.182 3.182L5.53 15.075 8.713 11.893zm5.303-5.303L17.478 9.778a2.25 2.25 0 0 1-3.182 3.182L10.53 10.075l3.182-3.182 0 .023z"/></svg>',
-  },
-  // {
-  //   key: 'dingtalk',
-  //   name: 'DingTalk',
-  //   icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm5.894 8.221l-1.897 6.376a.5.5 0 0 1-.957-.016l-1.238-3.81a.5.5 0 0 0-.477-.354l-3.81-.324a.5.5 0 0 1-.074-.993l6.376-1.897a.5.5 0 0 1 .577.718z"/></svg>',
-  // },
-  {
-    key: 'weixin',
-    name: 'Weixin',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.691 2.188C3.891 2.188 0 5.476 0 9.53c0 2.212 1.17 4.203 3.002 5.55a.59.59 0 01.213.665l-.39 1.48c-.019.07-.048.141-.048.213 0 .163.13.295.29.295a.326.326 0 00.167-.054l1.903-1.114a.864.864 0 01.717-.098 10.16 10.16 0 002.837.403c.276 0 .543-.027.811-.05-.857-2.578.157-4.972 1.932-6.446 1.703-1.415 3.882-1.98 5.853-1.838-.576-3.583-4.196-6.348-8.596-6.348zM5.785 5.991c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 01-1.162 1.178A1.17 1.17 0 014.623 7.17c0-.651.52-1.18 1.162-1.18zm5.813 0c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 01-1.162 1.178 1.17 1.17 0 01-1.162-1.178c0-.651.52-1.18 1.162-1.18zm3.68 4.025c-3.694 0-6.69 2.462-6.69 5.496 0 3.034 2.996 5.496 6.69 5.496.753 0 1.477-.1 2.158-.28a.66.66 0 01.548.074l1.46.854a.25.25 0 00.127.041.224.224 0 00.221-.225c0-.055-.022-.109-.037-.162l-.298-1.131a.453.453 0 01.163-.509C21.81 18.613 22.77 16.973 22.77 15.512c0-3.034-2.996-5.496-6.69-5.496h.198zm-2.454 3.347c.491 0 .889.404.889.902a.896.896 0 01-.889.903.896.896 0 01-.889-.903c0-.498.398-.902.889-.902zm4.912 0c.491 0 .889.404.889.902a.896.896 0 01-.889.903.896.896 0 01-.889-.903c0-.498.398-.902.889-.902z"/></svg>',
-  },
-  {
-    key: 'wecom',
-    name: 'WeCom',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.691 2.188C3.891 2.188 0 5.476 0 9.53c0 2.212 1.17 4.203 3.002 5.55a.59.59 0 01.213.665l-.39 1.48c-.019.07-.048.141-.048.213 0 .163.13.295.29.295a.326.326 0 00.167-.054l1.903-1.114a.864.864 0 01.717-.098 10.16 10.16 0 002.837.403c.276 0 .543-.027.811-.05-.857-2.578.157-4.972 1.932-6.446 1.703-1.415 3.882-1.98 5.853-1.838-.576-3.583-4.196-6.348-8.596-6.348zM5.785 5.991c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 01-1.162 1.178A1.17 1.17 0 014.623 7.17c0-.651.52-1.18 1.162-1.18zm5.813 0c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 01-1.162 1.178 1.17 1.17 0 01-1.162-1.178c0-.651.52-1.18 1.162-1.18zm3.68 4.025c-3.694 0-6.69 2.462-6.69 5.496 0 3.034 2.996 5.496 6.69 5.496.753 0 1.477-.1 2.158-.28a.66.66 0 01.548.074l1.46.854a.25.25 0 00.127.041.224.224 0 00.221-.225c0-.055-.022-.109-.037-.162l-.298-1.131a.453.453 0 01.163-.509C21.81 18.613 22.77 16.973 22.77 15.512c0-3.034-2.996-5.496-6.69-5.496h.198zm-2.454 3.347c.491 0 .889.404.889.902a.896.896 0 01-.889.903.896.896 0 01-.889-.903c0-.498.398-.902.889-.902zm4.912 0c.491 0 .889.404.889.902a.896.896 0 01-.889.903.896.896 0 01-.889-.903c0-.498.398-.902.889-.902z"/></svg>',
-  },
+  { key: 'telegram', name: 'Telegram', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0z"/></svg>' },
+  { key: 'discord', name: 'Discord', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152z"/></svg>' },
+  { key: 'slack', name: 'Slack', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523z"/></svg>' },
+  { key: 'whatsapp', name: 'WhatsApp', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967z"/></svg>' },
+  { key: 'matrix', name: 'Matrix', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M.632.55v22.9H2.28V24H0V0h2.28v.55z"/></svg>' },
+  { key: 'feishu', name: 'Feishu', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6.59 3.41a2.25 2.25 0 0 1 3.182 0z"/></svg>' },
+  { key: 'weixin', name: 'Weixin', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.691 2.188C3.891 2.188 0 5.476 0 9.53z"/></svg>' },
+  { key: 'wecom', name: 'WeCom', icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8.691 2.188C3.891 2.188 0 5.476 0 9.53z"/></svg>' },
 ]
 </script>
 
@@ -162,144 +379,58 @@ const platforms = [
       :key="p.key"
       :name="p.name"
       :icon="p.icon"
-      :config="settingsStore[p.key as keyof typeof settingsStore] as Record<string, any>"
+      :config="getSettings(p.key)"
       :credentials="getCreds(p.key)"
     >
-      <!-- Telegram -->
       <template v-if="p.key === 'telegram'">
         <SettingRow :label="t('platform.botToken')" :hint="t('platform.botTokenHint')">
           <NInput :value="getCreds('telegram').token || ''" clearable size="small" class="input-lg" placeholder="123456:ABC-DEF..." @update:value="v => saveCredentials('telegram', { token: v })" />
         </SettingRow>
         <SettingRow :label="t('platform.requireMention')" :hint="t('platform.requireMentionGroup')">
-          <NSwitch :value="settingsStore.telegram.require_mention" @update:value="v => saveChannel('telegram', { require_mention: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.reactions')" :hint="t('platform.reactionsHint')">
-          <NSwitch :value="settingsStore.telegram.reactions" @update:value="v => saveChannel('telegram', { reactions: v })" />
+          <NSwitch :value="getSettings('telegram').require_mention" @update:value="v => saveChannel('telegram', { require_mention: v })" />
         </SettingRow>
         <SettingRow :label="t('platform.freeResponseChats')" :hint="t('platform.freeResponseChatsHint')">
-          <NInput :value="settingsStore.telegram.free_response_chats || ''" size="small" placeholder="chat_id1,chat_id2" @update:value="v => saveChannel('telegram', { free_response_chats: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.mentionPatterns')" :hint="t('platform.mentionPatternsHint')">
-          <NInput :value="(settingsStore.telegram.mention_patterns || []).join(', ')" size="small" placeholder="pattern1, pattern2" @update:value="v => saveChannel('telegram', { mention_patterns: v ? v.split(',').map(s => s.trim()) : [] })" />
+          <NInput :value="getSettings('telegram').free_response_chats || ''" size="small" placeholder="chat_id1,chat_id2" @update:value="v => saveChannel('telegram', { free_response_chats: v })" />
         </SettingRow>
       </template>
 
-      <!-- Discord -->
-      <template v-if="p.key === 'discord'">
+      <template v-else-if="p.key === 'discord'">
         <SettingRow :label="t('platform.botToken')" :hint="t('platform.botTokenHint')">
           <NInput :value="getCreds('discord').token || ''" clearable size="small" class="input-lg" placeholder="Bot token..." @update:value="v => saveCredentials('discord', { token: v })" />
         </SettingRow>
-        <SettingRow :label="t('platform.requireMention')" :hint="t('platform.requireMentionChannel')">
-          <NSwitch :value="settingsStore.discord.require_mention" @update:value="v => saveChannel('discord', { require_mention: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.autoThread')" :hint="t('platform.autoThreadHint')">
-          <NSwitch :value="settingsStore.discord.auto_thread" @update:value="v => saveChannel('discord', { auto_thread: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.reactions')" :hint="t('platform.reactionsHint')">
-          <NSwitch :value="settingsStore.discord.reactions" @update:value="v => saveChannel('discord', { reactions: v })" />
-        </SettingRow>
         <SettingRow :label="t('platform.freeResponseChannels')" :hint="t('platform.freeResponseChannelsHint')">
-          <NInput :value="settingsStore.discord.free_response_channels || ''" size="small" placeholder="channel_id1,channel_id2" @update:value="v => saveChannel('discord', { free_response_channels: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.allowedChannels')" :hint="t('platform.allowedChannelsHint')">
-          <NInput :value="settingsStore.discord.allowed_channels || ''" size="small" placeholder="channel_id1,channel_id2" @update:value="v => saveChannel('discord', { allowed_channels: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.ignoredChannels')" :hint="t('platform.ignoredChannelsHint')">
-          <NInput :value="settingsStore.discord.ignored_channels || ''" size="small" placeholder="channel_id1,channel_id2" @update:value="v => saveChannel('discord', { ignored_channels: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.noThreadChannels')" :hint="t('platform.noThreadChannelsHint')">
-          <NInput :value="settingsStore.discord.no_thread_channels || ''" size="small" placeholder="channel_id1,channel_id2" @update:value="v => saveChannel('discord', { no_thread_channels: v })" />
+          <NInput :value="getSettings('discord').free_response_channels || ''" size="small" placeholder="channel_id1,channel_id2" @update:value="v => saveChannel('discord', { free_response_channels: v })" />
         </SettingRow>
       </template>
 
-      <!-- Slack -->
-      <template v-if="p.key === 'slack'">
+      <template v-else-if="p.key === 'slack'">
         <SettingRow :label="t('platform.botToken')" :hint="t('platform.botTokenHint')">
           <NInput :value="getCreds('slack').token || ''" clearable size="small" class="input-lg" placeholder="xoxb-..." @update:value="v => saveCredentials('slack', { token: v })" />
         </SettingRow>
-        <SettingRow :label="t('platform.requireMention')" :hint="t('platform.requireMentionChannel')">
-          <NSwitch :value="settingsStore.slack.require_mention" @update:value="v => saveChannel('slack', { require_mention: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.allowBots')" :hint="t('platform.allowBotsHint')">
-          <NSwitch :value="settingsStore.slack.allow_bots" @update:value="v => saveChannel('slack', { allow_bots: v })" />
-        </SettingRow>
         <SettingRow :label="t('platform.freeResponseChannels')" :hint="t('platform.freeResponseChannelsHint')">
-          <NInput :value="settingsStore.slack.free_response_channels || ''" size="small" placeholder="channel_id1,channel_id2" @update:value="v => saveChannel('slack', { free_response_channels: v })" />
+          <NInput :value="getSettings('slack').free_response_channels || ''" size="small" placeholder="channel_id1,channel_id2" @update:value="v => saveChannel('slack', { free_response_channels: v })" />
         </SettingRow>
       </template>
 
-      <!-- WhatsApp -->
-      <template v-if="p.key === 'whatsapp'">
+      <template v-else-if="p.key === 'whatsapp'">
         <SettingRow :label="t('platform.waEnabled')" :hint="t('platform.waEnabledHint')">
           <NSwitch :value="getCreds('whatsapp').enabled" @update:value="v => saveCredentials('whatsapp', { enabled: v })" />
         </SettingRow>
-        <SettingRow :label="t('platform.requireMention')" :hint="t('platform.requireMentionGroup')">
-          <NSwitch :value="settingsStore.whatsapp.require_mention" @update:value="v => saveChannel('whatsapp', { require_mention: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.freeResponseChats')" :hint="t('platform.freeResponseChatsHint')">
-          <NInput :value="settingsStore.whatsapp.free_response_chats || ''" size="small" placeholder="chat_id1,chat_id2" @update:value="v => saveChannel('whatsapp', { free_response_chats: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.mentionPatterns')" :hint="t('platform.mentionPatternsHint')">
-          <NInput :value="(settingsStore.whatsapp.mention_patterns || []).join(', ')" size="small" placeholder="pattern1, pattern2" @update:value="v => saveChannel('whatsapp', { mention_patterns: v ? v.split(',').map(s => s.trim()) : [] })" />
-        </SettingRow>
       </template>
 
-      <!-- Matrix -->
-      <template v-if="p.key === 'matrix'">
+      <template v-else-if="p.key === 'matrix'">
         <SettingRow :label="t('platform.accessToken')" :hint="t('platform.accessTokenHint')">
           <NInput :value="getCreds('matrix').token || ''" clearable size="small" class="input-lg" placeholder="syt_..." @update:value="v => saveCredentials('matrix', { token: v })" />
         </SettingRow>
-        <SettingRow :label="t('platform.homeserver')" :hint="t('platform.homeserverHint')">
-          <NInput :value="getCreds('matrix').extra?.homeserver || ''" clearable size="small" class="input-lg" placeholder="https://matrix.org" @update:value="v => saveCredentials('matrix', { extra: { ...getCreds('matrix').extra, homeserver: v } })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.requireMention')" :hint="t('platform.requireMentionRoom')">
-          <NSwitch :value="settingsStore.matrix.require_mention" @update:value="v => saveChannel('matrix', { require_mention: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.autoThread')" :hint="t('platform.autoThreadHintRoom')">
-          <NSwitch :value="settingsStore.matrix.auto_thread" @update:value="v => saveChannel('matrix', { auto_thread: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.dmMentionThreads')" :hint="t('platform.dmMentionThreadsHint')">
-          <NSwitch :value="settingsStore.matrix.dm_mention_threads" @update:value="v => saveChannel('matrix', { dm_mention_threads: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.freeResponseRooms')" :hint="t('platform.freeResponseRoomsHint')">
-          <NInput :value="settingsStore.matrix.free_response_rooms || ''" size="small" placeholder="room_id1,room_id2" @update:value="v => saveChannel('matrix', { free_response_rooms: v })" />
-        </SettingRow>
       </template>
 
-      <!-- Feishu -->
-      <template v-if="p.key === 'feishu'">
+      <template v-else-if="p.key === 'feishu'">
         <SettingRow :label="t('platform.appId')" :hint="t('platform.appIdHint')">
           <NInput :value="getCreds('feishu').extra?.app_id || ''" clearable size="small" class="input-lg" placeholder="cli_..." @update:value="v => saveCredentials('feishu', { extra: { ...getCreds('feishu').extra, app_id: v } })" />
         </SettingRow>
-        <SettingRow :label="t('platform.appSecret')" :hint="t('platform.appSecretHint')">
-          <NInput :value="getCreds('feishu').extra?.app_secret || ''" clearable size="small" class="input-lg" placeholder="App Secret" @update:value="v => saveCredentials('feishu', { extra: { ...getCreds('feishu').extra, app_secret: v } })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.requireMention')" :hint="t('platform.requireMentionGroup')">
-          <NSwitch :value="settingsStore.feishu.require_mention" @update:value="v => saveChannel('feishu', { require_mention: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.freeResponseChats')" :hint="t('platform.freeResponseChatsHint')">
-          <NInput :value="settingsStore.feishu.free_response_chats || ''" size="small" placeholder="chat_id1,chat_id2" @update:value="v => saveChannel('feishu', { free_response_chats: v })" />
-        </SettingRow>
       </template>
 
-      <!-- DingTalk -->
-      <template v-if="p.key === 'dingtalk'">
-        <SettingRow :label="t('platform.clientId')" :hint="t('platform.clientIdHint')">
-          <NInput :value="getCreds('dingtalk').extra?.client_id || ''" clearable size="small" class="input-lg" placeholder="Client ID" @update:value="v => saveCredentials('dingtalk', { extra: { ...getCreds('dingtalk').extra, client_id: v } })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.clientSecret')" :hint="t('platform.clientSecretHint')">
-          <NInput :value="getCreds('dingtalk').extra?.client_secret || ''" clearable size="small" class="input-lg" placeholder="Client Secret" @update:value="v => saveCredentials('dingtalk', { extra: { ...getCreds('dingtalk').extra, client_secret: v } })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.requireMention')" :hint="t('platform.requireMentionGroup')">
-          <NSwitch :value="settingsStore.dingtalk.require_mention" @update:value="v => saveChannel('dingtalk', { require_mention: v })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.freeResponseChats')" :hint="t('platform.freeResponseChatsHint')">
-          <NInput :value="settingsStore.dingtalk.free_response_chats || ''" size="small" placeholder="chat_id1,chat_id2" @update:value="v => saveChannel('dingtalk', { free_response_chats: v })" />
-        </SettingRow>
-      </template>
-
-      <!-- Weixin -->
-      <template v-if="p.key === 'weixin'">
+      <template v-else-if="p.key === 'weixin'">
         <div class="weixin-qr-section">
           <NButton
             v-if="wxQrStatus === 'idle' || wxQrStatus === 'error' || wxQrStatus === 'expired' || wxQrStatus === 'confirmed'"
@@ -317,21 +448,67 @@ const platforms = [
             {{ wxQrStatus === 'scaned' ? t('platform.qrScanedHint') : t('platform.qrScanHint') }}
           </div>
         </div>
-        <SettingRow :label="t('platform.weixinToken')" :hint="t('platform.weixinTokenHint')">
-          <NInput :value="getCreds('weixin').token || ''" clearable size="small" class="input-lg" placeholder="Token" @update:value="v => saveCredentials('weixin', { token: v })" />
+
+        <div class="weixin-account-pool">
+          <div class="weixin-account-pool-head">
+            <div>
+              <div class="weixin-account-pool-title">{{ t('platform.weixinBots') }}</div>
+              <div class="weixin-account-pool-hint">{{ t('platform.weixinBotsHint') }}</div>
+            </div>
+            <NTag size="small" round>{{ weixinAccounts.length }}</NTag>
+          </div>
+
+          <div v-if="weixinAccounts.length" class="weixin-account-list">
+            <div
+              v-for="account in weixinAccounts"
+              :key="account.account_id || account.token"
+              class="weixin-account-item"
+              :class="{ primary: account.account_id === primaryWeixinAccountId }"
+            >
+              <div class="weixin-account-item-main">
+                <div class="weixin-account-id">{{ account.account_id || '-' }}</div>
+                <div class="weixin-account-base">{{ account.base_url || 'https://ilinkai.weixin.qq.com' }}</div>
+              </div>
+              <div class="weixin-account-actions">
+                <NTag v-if="account.account_id === primaryWeixinAccountId" size="small" type="success" round>
+                  {{ t('platform.weixinPrimary') }}
+                </NTag>
+                <NButton
+                  v-else
+                  size="tiny"
+                  quaternary
+                  @click="setPrimaryWeixinAccount(String(account.account_id || ''))"
+                >
+                  {{ t('platform.weixinSetPrimary') }}
+                </NButton>
+                <NButton
+                  size="tiny"
+                  quaternary
+                  type="error"
+                  @click="removeWeixinAccount(String(account.account_id || ''))"
+                >
+                  {{ t('common.delete') }}
+                </NButton>
+              </div>
+            </div>
+          </div>
+
+          <div v-else class="weixin-account-empty">
+            {{ t('platform.weixinNoBots') }}
+          </div>
+        </div>
+
+        <SettingRow :label="t('platform.weixinPrimaryToken')" :hint="t('platform.weixinPrimaryTokenHint')">
+          <NInput :value="getCreds('weixin').token || ''" clearable size="small" class="input-lg" placeholder="Token" @update:value="v => saveWeixinPrimaryCredentials({ token: v })" />
         </SettingRow>
-        <SettingRow :label="t('platform.accountId')" :hint="t('platform.accountIdHint')">
-          <NInput :value="getCreds('weixin').extra?.account_id || ''" clearable size="small" class="input-lg" placeholder="Account ID" @update:value="v => saveCredentials('weixin', { extra: { ...getCreds('weixin').extra, account_id: v } })" />
+        <SettingRow :label="t('platform.weixinPrimaryAccountId')" :hint="t('platform.weixinPrimaryAccountIdHint')">
+          <NInput :value="getCreds('weixin').extra?.account_id || ''" clearable size="small" class="input-lg" placeholder="Account ID" @update:value="v => saveWeixinPrimaryCredentials({ account_id: v })" />
         </SettingRow>
       </template>
 
-      <!-- WeCom -->
-      <template v-if="p.key === 'wecom'">
+      <template v-else-if="p.key === 'wecom'">
         <SettingRow :label="t('platform.botId')" :hint="t('platform.botIdHint')">
           <NInput :value="getCreds('wecom').extra?.bot_id || ''" clearable size="small" class="input-lg" placeholder="Bot ID" @update:value="v => saveCredentials('wecom', { extra: { ...getCreds('wecom').extra, bot_id: v } })" />
-        </SettingRow>
-        <SettingRow :label="t('platform.appSecret')" :hint="t('platform.wecomSecretHint')">
-          <NInput :value="getCreds('wecom').extra?.secret || ''" clearable size="small" class="input-lg" placeholder="Secret" @update:value="v => saveCredentials('wecom', { extra: { ...getCreds('wecom').extra, secret: v } })" />
         </SettingRow>
       </template>
     </PlatformCard>
@@ -360,6 +537,86 @@ const platforms = [
 
 .weixin-qr-hint {
   font-size: 13px;
+  color: $text-secondary;
+}
+
+.weixin-account-pool {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid rgba($text-secondary, 0.12);
+  border-radius: 12px;
+  background: rgba($bg-card, 0.9);
+}
+
+.weixin-account-pool-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.weixin-account-pool-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: $text-primary;
+}
+
+.weixin-account-pool-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: $text-secondary;
+}
+
+.weixin-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.weixin-account-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba($text-secondary, 0.12);
+  background: rgba($bg-card, 0.96);
+}
+
+.weixin-account-item.primary {
+  border-color: rgba($success, 0.35);
+  box-shadow: inset 0 0 0 1px rgba($success, 0.15);
+}
+
+.weixin-account-item-main {
+  min-width: 0;
+}
+
+.weixin-account-id {
+  font-size: 13px;
+  font-weight: 600;
+  color: $text-primary;
+  word-break: break-all;
+}
+
+.weixin-account-base {
+  margin-top: 4px;
+  font-size: 12px;
+  color: $text-secondary;
+  word-break: break-all;
+}
+
+.weixin-account-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.weixin-account-empty {
+  font-size: 12px;
   color: $text-secondary;
 }
 </style>

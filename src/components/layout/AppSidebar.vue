@@ -2,44 +2,59 @@
 import { computed, ref, onMounted, onUnmounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
+import { useMessage } from "naive-ui";
 import { useAppStore } from "@/stores/app";
 import ModelSelector from "./ModelSelector.vue";
 import LanguageSwitch from "./LanguageSwitch.vue";
 import danceVideo from "@/assets/dance.mp4";
 
 const { t } = useI18n();
+const message = useMessage();
 const route = useRoute();
 const router = useRouter();
 const appStore = useAppStore();
 const canvasRef = ref<HTMLCanvasElement>();
+const videoRef = ref<HTMLVideoElement | null>(null);
+const animationFrameRef = ref<number | null>(null);
 
-const selectedKey = computed(() => route.name as string);
+const selectedKey = computed(() => route.name === 'agent-chat' ? 'chat' : route.name as string);
+
+const onVisible = () => {
+  const video = videoRef.value;
+  if (document.visibilityState === "visible" && video?.paused) {
+    video.play();
+  }
+};
 
 onMounted(() => {
   const canvas = canvasRef.value;
   if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
+  const context = canvas.getContext("2d");
+  if (!context) return;
+
+  const canvasEl = canvas as HTMLCanvasElement;
+  const ctx2d = context as CanvasRenderingContext2D;
 
   const video = document.createElement("video");
   video.src = danceVideo;
   video.muted = true;
   video.playsInline = true;
   video.autoplay = true;
+  videoRef.value = video;
 
   video.addEventListener("loadeddata", () => {
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    canvasEl.width = video.videoWidth;
+    canvasEl.height = video.videoHeight;
   });
 
   function draw() {
-    if (video.readyState >= 2 && ctx && canvas) {
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    if (video.readyState >= 2) {
+      ctx2d.drawImage(video, 0, 0, canvasEl.width, canvasEl.height);
     }
     if (video.currentTime >= video.duration - 0.05) {
       video.currentTime = 0;
     }
-    requestAnimationFrame(draw);
+    animationFrameRef.value = requestAnimationFrame(draw);
   }
 
   video.addEventListener("canplay", () => {
@@ -47,21 +62,37 @@ onMounted(() => {
   });
 
   video.play();
-
-  const onVisible = () => {
-    if (document.visibilityState === "visible" && video.paused) {
-      video.play();
-    }
-  };
   document.addEventListener("visibilitychange", onVisible);
+});
 
-  onUnmounted(() => {
-    document.removeEventListener("visibilitychange", onVisible);
-  });
+onUnmounted(() => {
+  document.removeEventListener("visibilitychange", onVisible);
+  if (animationFrameRef.value !== null) {
+    cancelAnimationFrame(animationFrameRef.value);
+  }
+  if (videoRef.value) {
+    videoRef.value.pause();
+    videoRef.value.src = "";
+    videoRef.value.load();
+    videoRef.value = null;
+  }
 });
 
 function handleNav(key: string) {
   router.push({ name: key });
+}
+
+async function handleStartGateway() {
+  try {
+    await appStore.startGatewayConnection();
+    if (appStore.connected) {
+      message.success(t("sidebar.gatewayStarted"));
+      return;
+    }
+    message.error(t("sidebar.gatewayStartFailed"));
+  } catch (err: any) {
+    message.error(err?.message || t("sidebar.gatewayStartFailed"));
+  }
 }
 </script>
 
@@ -217,6 +248,29 @@ function handleNav(key: string) {
 
       <button
         class="nav-item"
+        :class="{ active: selectedKey === 'teams' }"
+        @click="handleNav('teams')"
+      >
+        <svg
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+        </svg>
+        <span>{{ t("sidebar.teams") }}</span>
+      </button>
+
+      <button
+        class="nav-item"
         :class="{ active: selectedKey === 'memory' }"
         @click="handleNav('memory')"
       >
@@ -334,19 +388,33 @@ function handleNav(key: string) {
 
     <div class="sidebar-footer">
       <div class="status-row">
-        <div
-          class="status-indicator"
-          :class="{
-            connected: appStore.connected,
-            disconnected: !appStore.connected,
-          }"
-        >
-          <span class="status-dot"></span>
-          <span class="status-text">{{
-            appStore.connected
-              ? t("sidebar.connected")
-              : t("sidebar.disconnected")
-          }}</span>
+        <div class="status-group">
+          <div
+            class="status-indicator"
+            :class="{
+              connected: appStore.connected,
+              disconnected: !appStore.connected,
+            }"
+          >
+            <span class="status-dot"></span>
+            <span class="status-text">{{
+              appStore.connected
+                ? t("sidebar.connected")
+                : t("sidebar.disconnected")
+            }}</span>
+          </div>
+          <button
+            v-if="!appStore.connected"
+            class="status-action"
+            :disabled="appStore.startingGateway"
+            @click="handleStartGateway"
+          >
+            {{
+              appStore.startingGateway
+                ? t("sidebar.starting")
+                : t("sidebar.start")
+            }}
+          </button>
         </div>
         <LanguageSwitch />
       </div>
@@ -457,6 +525,12 @@ function handleNav(key: string) {
   padding: 8px 12px;
 }
 
+.status-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .status-indicator {
   display: flex;
   align-items: center;
@@ -484,6 +558,28 @@ function handleNav(key: string) {
   }
 }
 
+.status-action {
+  border: 1px solid rgba($accent-primary, 0.24);
+  background: rgba($accent-primary, 0.1);
+  color: $accent-primary;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: all $transition-fast;
+
+  &:hover:not(:disabled) {
+    background: rgba($accent-primary, 0.16);
+    border-color: rgba($accent-primary, 0.4);
+  }
+
+  &:disabled {
+    cursor: wait;
+    opacity: 0.7;
+  }
+}
+
 .version-info {
   padding: 2px 12px 8px;
   font-size: 11px;
@@ -499,6 +595,11 @@ function handleNav(key: string) {
     flex-direction: column;
     align-items: flex-start;
     gap: 8px;
+  }
+
+  .status-group {
+    width: 100%;
+    justify-content: space-between;
   }
 
   .sidebar {

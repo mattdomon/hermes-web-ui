@@ -1,11 +1,12 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { checkHealth, fetchAvailableModels, updateDefaultModel, type AvailableModelGroup } from '@/api/system'
+import { checkHealth, fetchAvailableModels, startGatewayServer, updateDefaultModel, type AvailableModelGroup } from '@/api/system'
 
 export const useAppStore = defineStore('app', () => {
   const sidebarOpen = ref(false)
 
   const connected = ref(false)
+  const startingGateway = ref(false)
   const serverVersion = ref('')
   const modelGroups = ref<AvailableModelGroup[]>([])
   const selectedModel = ref('')
@@ -35,6 +36,22 @@ export const useAppStore = defineStore('app', () => {
       selectedProvider.value = res.provider || ''
     } catch {
       // ignore
+    }
+  }
+
+  async function startGatewayConnection() {
+    if (startingGateway.value) return
+
+    startingGateway.value = true
+    try {
+      const result = await startGatewayServer()
+      await checkConnection()
+      if (connected.value) {
+        await loadModels()
+      }
+      return result
+    } finally {
+      startingGateway.value = false
     }
   }
 
@@ -78,6 +95,7 @@ export const useAppStore = defineStore('app', () => {
     toggleSidebar,
     closeSidebar,
     connected,
+    startingGateway,
     serverVersion,
     modelGroups,
     selectedModel,
@@ -86,6 +104,7 @@ export const useAppStore = defineStore('app', () => {
     sessionPersistence,
     maxTokens,
     checkConnection,
+    startGatewayConnection,
     loadModels,
     switchModel,
     startHealthPolling,

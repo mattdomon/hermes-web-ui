@@ -16,6 +16,11 @@ const router = createRouter({
       component: () => import('@/views/ChatView.vue'),
     },
     {
+      path: '/agents/:id/chat',
+      name: 'agent-chat',
+      component: () => import('@/views/ChatView.vue'),
+    },
+    {
       path: '/jobs',
       name: 'jobs',
       component: () => import('@/views/JobsView.vue'),
@@ -64,6 +69,11 @@ const router = createRouter({
       path: '/agents',
       name: 'agents',
       component: () => import('@/views/AgentsView.vue'),
+    },
+    {
+      path: '/teams',
+      name: 'teams',
+      component: () => import('@/views/TeamsView.vue'),
     },
   ],
 })

@@ -8,6 +8,7 @@ const props = defineProps<{ message: Message }>();
 const { t } = useI18n();
 
 const isSystem = computed(() => props.message.role === "system");
+const isAssistant = computed(() => props.message.role === "assistant");
 const toolExpanded = ref(false);
 
 const timeStr = computed(() => {
@@ -57,6 +58,16 @@ const formattedToolResult = computed(() => {
       return raw.slice(0, 2000) + "\n" + t("chat.truncated");
     return raw;
   }
+});
+
+const runtimeModelLabel = computed(() => {
+  const provider = props.message.runtimeProvider?.trim();
+  const model = props.message.runtimeModel?.trim();
+
+  if (provider && model) return `${provider} / ${model}`;
+  if (model) return model;
+  if (provider) return provider;
+  return "";
 });
 </script>
 
@@ -173,6 +184,13 @@ const formattedToolResult = computed(() => {
             <span v-if="message.isStreaming && !message.content" class="streaming-dots">
               <span></span><span></span><span></span>
             </span>
+          </div>
+          <div
+            v-if="isAssistant && runtimeModelLabel"
+            class="message-runtime"
+          >
+            <span class="message-runtime-label">{{ t("chat.runtimeModel") }}</span>
+            <span class="message-runtime-value">{{ runtimeModelLabel }}</span>
           </div>
           <div class="message-time">{{ timeStr }}</div>
         </div>
@@ -315,6 +333,34 @@ const formattedToolResult = computed(() => {
   color: $text-muted;
   margin-top: 4px;
   padding: 0 4px;
+}
+
+.message-runtime {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 6px;
+  margin-left: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.05);
+  color: $text-secondary;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.message-runtime-label {
+  color: $text-muted;
+  flex-shrink: 0;
+}
+
+.message-runtime-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-line {

@@ -1,15 +1,39 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onMounted, watch } from 'vue'
 import ChatPanel from '@/components/chat/ChatPanel.vue'
 import { useAppStore } from '@/stores/app'
 import { useChatStore } from '@/stores/chat'
+import { useRoute } from 'vue-router'
+import { fetchAgent } from '@/api/agents'
 
 const appStore = useAppStore()
 const chatStore = useChatStore()
+const route = useRoute()
 
-onMounted(() => {
+async function syncAgentRoute() {
+  const agentId = route.name === 'agent-chat' ? String(route.params.id || '') : ''
+  if (!agentId) {
+    chatStore.clearRouteAgent()
+    return
+  }
+
+  try {
+    const agent = await fetchAgent(agentId)
+    await chatStore.bindRouteAgent(agent)
+  } catch (err) {
+    console.error('Failed to bind agent chat route:', err)
+    chatStore.clearRouteAgent()
+  }
+}
+
+onMounted(async () => {
   appStore.loadModels()
-  chatStore.loadSessions()
+  await chatStore.loadSessions()
+  await syncAgentRoute()
+})
+
+watch(() => route.fullPath, async () => {
+  await syncAgentRoute()
 })
 </script>
 

@@ -1,19 +1,18 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, onMounted } from "vue";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
-import { setApiKey, hasApiKey } from "@/api/client";
+import { setApiKey, hasApiKey, getLastApiKey } from "@/api/client";
 
 const { t } = useI18n();
 const router = useRouter();
 
-// Read token saved by main.ts (before router strips URL params)
 const urlToken = (window as any).__LOGIN_TOKEN__ || "";
 
-const token = ref(urlToken);
+const token = ref(urlToken || getLastApiKey());
 const loading = ref(false);
 const errorMsg = ref("");
-// If already has a key, try to go to main page
+
 if (hasApiKey()) {
   router.replace("/chat");
 }
@@ -29,7 +28,6 @@ async function handleLogin() {
   errorMsg.value = "";
 
   try {
-    // Validate token by calling an auth-required endpoint
     const res = await fetch("/api/sessions", {
       headers: { Authorization: `Bearer ${key}` },
     });
@@ -48,6 +46,25 @@ async function handleLogin() {
     loading.value = false;
   }
 }
+
+async function bootstrapToken() {
+  if (hasApiKey()) return;
+
+  if (urlToken) {
+    token.value = urlToken;
+    await handleLogin();
+    return;
+  }
+
+  if (token.value) {
+    await handleLogin();
+    return;
+  }
+}
+
+onMounted(() => {
+  bootstrapToken();
+});
 </script>
 
 <template>

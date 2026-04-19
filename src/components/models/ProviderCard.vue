@@ -51,17 +51,16 @@ async function handleTest() {
 <template>
   <div class="provider-card">
     <div class="card-header">
-      <h3 class="provider-name">{{ displayName }}</h3>
+      <div class="header-copy">
+        <h3 class="provider-name">{{ displayName }}</h3>
+        <div class="provider-id mono">{{ provider.provider }}</div>
+      </div>
       <span class="type-badge" :class="isCustom ? 'custom' : 'builtin'">
         {{ isCustom ? t('models.customType') : t('models.builtIn') }}
       </span>
     </div>
 
     <div class="card-body">
-      <div class="info-row">
-        <span class="info-label">{{ t('models.provider') }}</span>
-        <code class="info-value mono">{{ provider.provider }}</code>
-      </div>
       <div class="info-row">
         <span class="info-label">{{ t('models.baseUrl') }}</span>
         <code class="info-value mono">{{ provider.base_url }}</code>
@@ -101,9 +100,14 @@ async function handleTest() {
 
 .card-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   margin-bottom: 12px;
+  gap: 12px;
+}
+
+.header-copy {
+  min-width: 0;
 }
 
 .provider-name {
@@ -113,7 +117,15 @@ async function handleTest() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 70%;
+}
+
+.provider-id {
+  margin-top: 4px;
+  font-size: 12px;
+  color: $text-muted;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .type-badge {

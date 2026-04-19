@@ -5,6 +5,14 @@ export interface HealthResponse {
   version?: string
 }
 
+export interface GatewayStartResponse {
+  success: boolean
+  alreadyRunning?: boolean
+  mode?: 'already-running' | 'service' | 'background'
+  output?: string
+  pid?: number | null
+}
+
 export interface Model {
   id: string
   object: string
@@ -99,6 +107,12 @@ export interface ModelRoutingResponse {
 
 export async function checkHealth(): Promise<HealthResponse> {
   return request<HealthResponse>('/health')
+}
+
+export async function startGatewayServer(): Promise<GatewayStartResponse> {
+  return request<GatewayStartResponse>('/api/system/gateway/start', {
+    method: 'POST',
+  })
 }
 
 export async function fetchModels(): Promise<ModelsResponse> {

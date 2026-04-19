@@ -1,13 +1,28 @@
 import router from '@/router'
 
 const DEFAULT_BASE_URL = ''
+const API_KEY_STORAGE_KEY = 'hermes_api_key'
+const LAST_API_KEY_STORAGE_KEY = 'hermes_last_api_key'
 
 function getBaseUrl(): string {
   return localStorage.getItem('hermes_server_url') || DEFAULT_BASE_URL
 }
 
 export function getApiKey(): string {
-  return localStorage.getItem('hermes_api_key') || ''
+  return localStorage.getItem(API_KEY_STORAGE_KEY) || ''
+}
+
+export function getLastApiKey(): string {
+  const remembered = localStorage.getItem(LAST_API_KEY_STORAGE_KEY) || ''
+  if (remembered) {
+    return remembered
+  }
+
+  const current = getApiKey()
+  if (current) {
+    localStorage.setItem(LAST_API_KEY_STORAGE_KEY, current)
+  }
+  return current
 }
 
 export function setServerUrl(url: string) {
@@ -15,11 +30,16 @@ export function setServerUrl(url: string) {
 }
 
 export function setApiKey(key: string) {
-  localStorage.setItem('hermes_api_key', key)
+  localStorage.setItem(API_KEY_STORAGE_KEY, key)
+  localStorage.setItem(LAST_API_KEY_STORAGE_KEY, key)
 }
 
 export function clearApiKey() {
-  localStorage.removeItem('hermes_api_key')
+  const current = getApiKey()
+  if (current && !localStorage.getItem(LAST_API_KEY_STORAGE_KEY)) {
+    localStorage.setItem(LAST_API_KEY_STORAGE_KEY, current)
+  }
+  localStorage.removeItem(API_KEY_STORAGE_KEY)
 }
 
 export function hasApiKey(): boolean {

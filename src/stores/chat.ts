@@ -1,5 +1,6 @@
 import { startRun, streamRunEvents, type ChatMessage, type RunEvent } from '@/api/chat'
 import { deleteSession as deleteSessionApi, fetchSession, fetchSessions, type HermesMessage, type SessionSummary } from '@/api/sessions'
+import type { AgentInfo } from '@/api/agents'
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { useAppStore } from './app'
@@ -18,6 +19,8 @@ export interface Message {
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
   timestamp: number
+  runtimeModel?: string
+  runtimeProvider?: string
   toolName?: string
   toolPreview?: string
   toolArgs?: string
@@ -39,6 +42,23 @@ export interface Session {
   messageCount?: number
   inputTokens?: number
   outputTokens?: number
+  reasoningTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  agentId?: string
+  agentName?: string
+}
+
+export interface AgentBinding {
+  id: string
+  name: string
+  category?: string
+  description?: string
+  system?: string
+  workspace?: string
+  model?: string
+  provider?: string
+  skills?: string[]
 }
 
 function uid(): string {
@@ -156,13 +176,21 @@ function mapHermesSession(s: SessionSummary): Session {
     messageCount: s.message_count,
     inputTokens: s.input_tokens,
     outputTokens: s.output_tokens,
+    reasoningTokens: s.reasoning_tokens,
+    cacheReadTokens: s.cache_read_tokens,
+    cacheWriteTokens: s.cache_write_tokens,
+    agentId: undefined,
+    agentName: undefined,
   }
 }
 
 export const useChatStore = defineStore('chat', () => {
   const STORAGE_KEY = 'hermes_active_session'
+  const BINDINGS_KEY = 'hermes_session_agent_bindings'
   const sessions = ref<Session[]>([])
   const activeSessionId = ref<string | null>(localStorage.getItem(STORAGE_KEY))
+  const sessionBindings = ref<Record<string, AgentBinding>>(JSON.parse(localStorage.getItem(BINDINGS_KEY) || '{}'))
+  const routeAgentBinding = ref<AgentBinding | null>(null)
   const streamStates = ref<Map<string, AbortController>>(new Map())
   const isStreaming = computed(() => activeSessionId.value != null && streamStates.value.has(activeSessionId.value))
   const isLoadingSessions = ref(false)
@@ -170,12 +198,75 @@ export const useChatStore = defineStore('chat', () => {
 
   const activeSession = ref<Session | null>(null)
   const messages = computed<Message[]>(() => activeSession.value?.messages || [])
+  const visibleSessions = computed(() => {
+    if (!routeAgentBinding.value) return sessions.value
+    return sessions.value.filter(session => sessionBindings.value[session.id]?.id === routeAgentBinding.value?.id)
+  })
+
+  function persistBindings() {
+    localStorage.setItem(BINDINGS_KEY, JSON.stringify(sessionBindings.value))
+  }
+
+  function toAgentBinding(agent: AgentInfo): AgentBinding {
+    return {
+      id: agent.id,
+      name: agent.name,
+      category: agent.category,
+      description: agent.description,
+      system: agent.system,
+      workspace: agent.workspace,
+      model: agent.model,
+      provider: agent.provider,
+      skills: agent.skills || [],
+    }
+  }
+
+  function refreshSessionsForAgent(binding: AgentBinding) {
+    let changed = false
+    sessions.value.forEach(session => {
+      const existing = sessionBindings.value[session.id]
+      if (existing?.id !== binding.id) return
+
+      sessionBindings.value[session.id] = binding
+      session.agentId = binding.id
+      session.agentName = binding.name
+
+      if (activeSession.value?.id === session.id) {
+        activeSession.value.agentId = binding.id
+        activeSession.value.agentName = binding.name
+      }
+
+      changed = true
+    })
+
+    if (changed) {
+      persistBindings()
+    }
+  }
+
+  function buildAgentInstructions(binding: AgentBinding): string {
+    const parts = [
+      `You are the Hermes agent "${binding.name}".`,
+      binding.description ? `Agent description: ${binding.description}` : '',
+      binding.workspace ? `Working directory: ${binding.workspace}` : '',
+      binding.skills?.length ? `Preferred skills: ${binding.skills.join(', ')}` : '',
+      binding.system ? `Agent system prompt:\n${binding.system}` : '',
+    ].filter(Boolean)
+    return parts.join('\n\n')
+  }
 
   async function loadSessions() {
     isLoadingSessions.value = true
     try {
       const list = await fetchSessions()
       sessions.value = list.map(mapHermesSession)
+      sessions.value.forEach(session => {
+        const binding = sessionBindings.value[session.id]
+        if (binding) {
+          session.agentId = binding.id
+          session.agentName = binding.name
+        }
+      })
       // Restore last active session, fallback to most recent
       const savedId = activeSessionId.value
       const targetId = savedId && sessions.value.some(s => s.id === savedId)
@@ -195,13 +286,21 @@ export const useChatStore = defineStore('chat', () => {
   function createSession(): Session {
     const session: Session = {
       id: uid(),
-      title: '',
+      title: routeAgentBinding.value?.name || '',
       source: 'api_server',
       messages: [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
+      model: undefined,
+      provider: undefined,
+      agentId: routeAgentBinding.value?.id,
+      agentName: routeAgentBinding.value?.name,
     }
     sessions.value.unshift(session)
+    if (routeAgentBinding.value) {
+      sessionBindings.value[session.id] = routeAgentBinding.value
+      persistBindings()
+    }
     return session
   }
 
@@ -209,6 +308,16 @@ export const useChatStore = defineStore('chat', () => {
     activeSessionId.value = sessionId
     localStorage.setItem(STORAGE_KEY, sessionId)
     activeSession.value = sessions.value.find(s => s.id === sessionId) || null
+    const storedBinding = sessionBindings.value[sessionId]
+    const binding = routeAgentBinding.value && storedBinding?.id === routeAgentBinding.value.id
+      ? routeAgentBinding.value
+      : storedBinding
+    if (activeSession.value && binding) {
+      sessionBindings.value[sessionId] = binding
+      persistBindings()
+      activeSession.value.agentId = binding.id
+      activeSession.value.agentName = binding.name
+    }
 
     // If session has no messages loaded, fetch from API
     if (activeSession.value && activeSession.value.messages.length === 0) {
@@ -220,6 +329,9 @@ export const useChatStore = defineStore('chat', () => {
           activeSession.value.messages = mapped
           activeSession.value.inputTokens = detail.input_tokens
           activeSession.value.outputTokens = detail.output_tokens
+          activeSession.value.reasoningTokens = detail.reasoning_tokens
+          activeSession.value.cacheReadTokens = detail.cache_read_tokens
+          activeSession.value.cacheWriteTokens = detail.cache_write_tokens
           // Update title: use Hermes title, or fallback to first user message
           if (detail.title) {
             activeSession.value.title = detail.title
@@ -239,12 +351,43 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  async function refreshSessionMetrics(sessionId: string) {
+    try {
+      const detail = await fetchSession(sessionId)
+      if (!detail) return
+
+      const target = sessions.value.find(s => s.id === sessionId)
+      if (!target) return
+
+      target.inputTokens = detail.input_tokens
+      target.outputTokens = detail.output_tokens
+      target.reasoningTokens = detail.reasoning_tokens
+      target.cacheReadTokens = detail.cache_read_tokens
+      target.cacheWriteTokens = detail.cache_write_tokens
+      target.messageCount = detail.message_count
+      target.updatedAt = Math.round((detail.ended_at || detail.started_at) * 1000)
+      if (detail.model) target.model = detail.model
+      if (detail.billing_provider) target.provider = detail.billing_provider
+
+      if (activeSession.value?.id === sessionId) {
+        activeSession.value.inputTokens = detail.input_tokens
+        activeSession.value.outputTokens = detail.output_tokens
+        activeSession.value.reasoningTokens = detail.reasoning_tokens
+        activeSession.value.cacheReadTokens = detail.cache_read_tokens
+        activeSession.value.cacheWriteTokens = detail.cache_write_tokens
+        activeSession.value.messageCount = detail.message_count
+        activeSession.value.updatedAt = Math.round((detail.ended_at || detail.started_at) * 1000)
+        if (detail.model) activeSession.value.model = detail.model
+        if (detail.billing_provider) activeSession.value.provider = detail.billing_provider
+      }
+    } catch (err) {
+      console.error('Failed to refresh session metrics:', err)
+    }
+  }
+
   function newChat() {
     if (isStreaming.value) return
     const session = createSession()
-    // Inherit current global model
-    const appStore = useAppStore()
-    session.model = appStore.selectedModel || undefined
     switchSession(session.id)
   }
 
@@ -262,9 +405,16 @@ export const useChatStore = defineStore('chat', () => {
   async function deleteSession(sessionId: string) {
     await deleteSessionApi(sessionId)
     sessions.value = sessions.value.filter(s => s.id !== sessionId)
+    if (sessionBindings.value[sessionId]) {
+      delete sessionBindings.value[sessionId]
+      persistBindings()
+    }
     if (activeSessionId.value === sessionId) {
-      if (sessions.value.length > 0) {
-        await switchSession(sessions.value[0].id)
+      const nextSessions = routeAgentBinding.value
+        ? sessions.value.filter(session => sessionBindings.value[session.id]?.id === routeAgentBinding.value?.id)
+        : sessions.value
+      if (nextSessions.length > 0) {
+        await switchSession(nextSessions[0].id)
       } else {
         const session = createSession()
         switchSession(session.id)
@@ -288,6 +438,29 @@ export const useChatStore = defineStore('chat', () => {
     const idx = s.messages.findIndex(m => m.id === id)
     if (idx !== -1) {
       s.messages[idx] = { ...s.messages[idx], ...update }
+    }
+  }
+
+  function applyRuntimeToMessages(sessionId: string, messageIds: string[], runtime: { model?: string; provider?: string }) {
+    if ((!runtime.model && !runtime.provider) || messageIds.length === 0) return
+    const target = sessions.value.find(s => s.id === sessionId)
+    if (!target) return
+
+    const idSet = new Set(messageIds)
+    target.messages = target.messages.map(message => {
+      if (!idSet.has(message.id) || message.role !== 'assistant') return message
+      return {
+        ...message,
+        runtimeModel: runtime.model || message.runtimeModel,
+        runtimeProvider: runtime.provider || message.runtimeProvider,
+      }
+    })
+
+    if (activeSession.value?.id === sessionId) {
+      activeSession.value = {
+        ...activeSession.value,
+        messages: target.messages,
+      }
     }
   }
 
@@ -343,11 +516,23 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       const appStore = useAppStore()
-      const sessionModel = activeSession.value?.model || appStore.selectedModel
+      const storedBinding = sessionBindings.value[sid]
+      const binding = routeAgentBinding.value && storedBinding?.id === routeAgentBinding.value.id
+        ? routeAgentBinding.value
+        : storedBinding
+      if (binding) {
+        sessionBindings.value[sid] = binding
+        persistBindings()
+      }
+      const sessionModel = binding?.model || activeSession.value?.model || appStore.selectedModel
+      if (binding?.provider && binding?.model) {
+        await appStore.switchModel(binding.model, binding.provider)
+      }
       const run = await startRun({
         input: inputText,
         conversation_history: history,
         session_id: sid,
+        instructions: binding ? buildAgentInstructions(binding) : undefined,
         model: sessionModel || undefined,
       })
 
@@ -367,6 +552,29 @@ export const useChatStore = defineStore('chat', () => {
         streamStates.value.delete(sid)
       }
 
+      const runAssistantMessageIds = new Set<string>()
+      let runFinalized = false
+
+      const finalizeRun = async () => {
+        if (runFinalized) return
+        runFinalized = true
+
+        const msgs = getSessionMsgs(sid)
+        const lastMsg = msgs[msgs.length - 1]
+        if (lastMsg?.isStreaming) {
+          updateMessage(sid, lastMsg.id, { isStreaming: false })
+        }
+        cleanup()
+        updateSessionTitle(sid)
+        await refreshSessionMetrics(sid)
+
+        const target = sessions.value.find(session => session.id === sid)
+        applyRuntimeToMessages(sid, [...runAssistantMessageIds], {
+          model: target?.model,
+          provider: target?.provider,
+        })
+      }
+
       // Listen to SSE events — all closures capture `sid`
       const ctrl = streamRunEvents(
         runId,
@@ -382,13 +590,15 @@ export const useChatStore = defineStore('chat', () => {
               if (last?.role === 'assistant' && last.isStreaming) {
                 last.content += evt.delta || ''
               } else {
+                const messageId = uid()
                 addMessage(sid, {
-                  id: uid(),
+                  id: messageId,
                   role: 'assistant',
                   content: evt.delta || '',
                   timestamp: Date.now(),
                   isStreaming: true,
                 })
+                runAssistantMessageIds.add(messageId)
               }
               break
             }
@@ -424,13 +634,7 @@ export const useChatStore = defineStore('chat', () => {
             }
 
             case 'run.completed': {
-              const msgs = getSessionMsgs(sid)
-              const lastMsg = msgs[msgs.length - 1]
-              if (lastMsg?.isStreaming) {
-                updateMessage(sid, lastMsg.id, { isStreaming: false })
-              }
-              cleanup()
-              updateSessionTitle(sid)
+              void finalizeRun()
               break
             }
 
@@ -462,15 +666,7 @@ export const useChatStore = defineStore('chat', () => {
           }
         },
         // onDone
-        () => {
-          const msgs = getSessionMsgs(sid)
-          const last = msgs[msgs.length - 1]
-          if (last?.isStreaming) {
-            updateMessage(sid, last.id, { isStreaming: false })
-          }
-          cleanup()
-          updateSessionTitle(sid)
-        },
+        () => { void finalizeRun() },
         // onError
         (err) => {
           const msgs = getSessionMsgs(sid)
@@ -519,14 +715,42 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  // Load sessions on init
-  loadSessions()
+  async function bindRouteAgent(agent: AgentInfo) {
+    routeAgentBinding.value = toAgentBinding(agent)
+    refreshSessionsForAgent(routeAgentBinding.value)
+
+    sessions.value.forEach(session => {
+      const binding = sessionBindings.value[session.id]
+      if (binding?.id === routeAgentBinding.value?.id) {
+        session.agentId = binding.id
+        session.agentName = binding.name
+      }
+    })
+
+    const matchingSessions = sessions.value.filter(session => sessionBindings.value[session.id]?.id === routeAgentBinding.value?.id)
+    if (matchingSessions.length === 0 && !isStreaming.value) {
+      const session = createSession()
+      await switchSession(session.id)
+      return
+    }
+
+    const currentVisible = activeSessionId.value && matchingSessions.some(session => session.id === activeSessionId.value)
+    if (!currentVisible && matchingSessions.length > 0) {
+      await switchSession(matchingSessions[0].id)
+    }
+  }
+
+  function clearRouteAgent() {
+    routeAgentBinding.value = null
+  }
 
   return {
     sessions,
     activeSessionId,
     activeSession,
     messages,
+    visibleSessions,
+    routeAgentBinding,
     isStreaming,
     isLoadingSessions,
     isLoadingMessages,
@@ -537,5 +761,8 @@ export const useChatStore = defineStore('chat', () => {
     sendMessage,
     stopStreaming,
     loadSessions,
+    bindRouteAgent,
+    clearRouteAgent,
+    refreshSessionMetrics,
   }
 })

@@ -15,6 +15,8 @@ import { fsRoutes } from './routes/filesystem'
 import { configRoutes } from './routes/config'
 import { weixinRoutes } from './routes/weixin'
 import { agentsRoutes } from './routes/agents'
+import { teamsRoutes } from './routes/teams'
+import { systemRoutes } from './routes/system'
 import { setupTerminalWebSocket } from './routes/terminal'
 import * as hermesCli from './services/hermes-cli'
 import { getToken, authMiddleware } from './services/auth'
@@ -36,7 +38,7 @@ export async function bootstrap() {
   const authToken = await getToken()
   if (authToken) {
     app.use(await authMiddleware(authToken))
-    console.log(`🔐 Auth enabled — token: ${authToken}`)
+    console.log('🔐 Auth enabled')
   }
 
   await ensureApiServerConfig()
@@ -53,6 +55,8 @@ export async function bootstrap() {
   app.use(configRoutes.routes())
   app.use(weixinRoutes.routes())
   app.use(agentsRoutes.routes())
+  app.use(teamsRoutes.routes())
+  app.use(systemRoutes.routes())
 
   // health
   app.use(async (ctx, next) => {
@@ -76,6 +80,7 @@ export async function bootstrap() {
       }
       return
     }
+
     await next()
   })
 
@@ -202,7 +207,7 @@ async function ensureApiServerConfig() {
     let changed = false
 
     for (const [k, v] of Object.entries(defaults)) {
-      if (api[k] != null && api[k] !== v) {
+      if (api[k] == null || api[k] === '') {
         api[k] = v
         changed = true
       }
